@@ -12,6 +12,8 @@ v4.6.2
 - Updated Simbody to fix the velocity-dependent (bias) accelerations of `CustomJoint`s in which one coordinate drives more than one rotation axis (e.g., `walker_knee` in the Rajagopal et al. (2016) model and its derivatives) or coordinates drive the rotation axes out of order. Kinematics are unaffected, but acceleration-level results for models with these joints may change. Results from earlier versions may not be exactly reproducible. (simbody/simbody#909, #4508)
 - Updated `Scholz2015GeometryPath::computeMomentArm()` to support moment arm calculations for joints where generalized speeds are not equal to the time derivative of generalized coordinates, `u != qdot` (e.g., `EllipsoidJoint`). Additionally, if the `SimTK::State` passed to `computeMomentArm()` is already realized to `SimTK::Stage::Velocity` and the coordinate is not locked or prescribed, no internal copy of the `SimTK::State` is required, greatly improving performance over the previously-used `MomentArmSolver`. (#4504)
 - Updated the implementation of `FunctionBasedPath::produceForces()` so that computed mobility forces account for joints where `u != qdot`. (#4504)
+- Added support for moving path points in `Scholz2015GeometryPath`, whose locations in their parent frames are functions of one or more coordinates. Path length, lengthening speed, moment arms, and forces account for the motion of moving path points. (#4505)
+- `Scholz2015GeometryPath` path points no longer wrap a `PathPoint`: `getOrigin()`, `getInsertion()`, and `getPathPoint()` now return a `Scholz2015GeometryPathAbstractPoint`. Models saved with OpenSim 4.6 are converted when loaded. (#4505)
 
 v4.6.1
 ======

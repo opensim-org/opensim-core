@@ -24,6 +24,8 @@
 
 #include "Scholz2015GeometryPath.h"
 
+#include <OpenSim/Common/Constant.h>
+#include <OpenSim/Common/ScaleSet.h>
 #include <OpenSim/Simulation/Model/ForceConsumer.h>
 #include <OpenSim/Simulation/SimbodyEngine/Coordinate.h>
 #include <OpenSim/Simulation/Model/Model.h>
@@ -31,15 +33,150 @@
 
 using namespace OpenSim;
 
+namespace {
+
+// The location of a moving path point in the base frame B of its parent frame
+// F, X_BF * (x(q), y(q), z(q)), from the point's scalar location functions.
+class MovingPointFunction : public SimTK::Function_<SimTK::Vec3> {
+public:
+    MovingPointFunction(const SimTK::Transform& X_BF,
+            const Function& x, const Function& y, const Function& z) :
+            m_X_BF(X_BF),
+            m_x(x.createSimTKFunction()),
+            m_y(y.createSimTKFunction()),
+            m_z(z.createSimTKFunction()) {}
+
+    SimTK::Vec3 calcValue(const SimTK::Vector& q) const override {
+        return m_X_BF * SimTK::Vec3(m_x->calcValue(q), m_y->calcValue(q),
+                m_z->calcValue(q));
+    }
+
+    SimTK::Vec3 calcDerivative(const SimTK::Array_<int>& derivComponents,
+            const SimTK::Vector& q) const override {
+        return m_X_BF.R() * SimTK::Vec3(
+                m_x->calcDerivative(derivComponents, q),
+                m_y->calcDerivative(derivComponents, q),
+                m_z->calcDerivative(derivComponents, q));
+    }
+
+    int getArgumentSize() const override { return m_x->getArgumentSize(); }
+
+    int getMaxDerivativeOrder() const override {
+        return std::min({m_x->getMaxDerivativeOrder(),
+                m_y->getMaxDerivativeOrder(), m_z->getMaxDerivativeOrder()});
+    }
+
+private:
+    SimTK::Transform m_X_BF;
+    std::unique_ptr<SimTK::Function> m_x;
+    std::unique_ptr<SimTK::Function> m_y;
+    std::unique_ptr<SimTK::Function> m_z;
+};
+
+} // namespace
+
+//=============================================================================
+// SCHOLZ 2015 GEOMETRY PATH ABSTRACT POINT
+//=============================================================================
+const PhysicalFrame&
+Scholz2015GeometryPathAbstractPoint::getParentFrame() const {
+    return getConnectee<PhysicalFrame>("parent_frame");
+}
+
+const PhysicalFrame&
+Scholz2015GeometryPathAbstractPoint::findBaseFrame() const {
+    return static_cast<const PhysicalFrame&>(getParentFrame().findBaseFrame());
+}
+
 //=============================================================================
 // SCHOLZ 2015 GEOMETRY PATH POINT
 //=============================================================================
 Scholz2015GeometryPathPoint::Scholz2015GeometryPathPoint() {
-    constructProperty_PathPoint(PathPoint());
+    constructProperty_location(SimTK::Vec3(0.));
 }
 
-const PathPoint& Scholz2015GeometryPathPoint::getPathPoint() const {
-    return get_PathPoint();
+SimTK::CableSpanStation
+Scholz2015GeometryPathPoint::createCableSpanStation() const {
+    return getParentFrame().findTransformInBaseFrame() * get_location();
+}
+
+void Scholz2015GeometryPathPoint::updateFromXMLNode(SimTK::Xml::Element& node,
+        int versionNumber) {
+    auto pathPoint = node.element_begin("PathPoint");
+    if (pathPoint != node.element_end()) {
+        for (const std::string tag : {"socket_parent_frame", "location"}) {
+            auto child = pathPoint->element_begin(tag);
+            if (child == pathPoint->element_end()) {
+                continue;
+            }
+            std::string value = child->getValue();
+            if (tag == "socket_parent_frame" && value.rfind("../", 0) == 0) {
+                value = value.substr(3);
+            }
+            node.appendNode(SimTK::Xml::Element(tag, value));
+        }
+        node.eraseNode(pathPoint);
+    }
+    Super::updateFromXMLNode(node, versionNumber);
+}
+
+void Scholz2015GeometryPathPoint::extendScale(const SimTK::State& s,
+        const ScaleSet& scaleSet) {
+    Super::extendScale(s, scaleSet);
+    const SimTK::Vec3& scaleFactors =
+            getScaleFactors(scaleSet, getParentFrame());
+    if (scaleFactors == ModelComponent::InvalidScaleFactors) {
+        return;
+    }
+    upd_location() = get_location().elementwiseMultiply(scaleFactors);
+}
+
+//=============================================================================
+// SCHOLZ 2015 GEOMETRY PATH MOVING POINT
+//=============================================================================
+Scholz2015GeometryPathMovingPoint::Scholz2015GeometryPathMovingPoint() {
+    constructProperty_x_location(Constant(0.));
+    constructProperty_y_location(Constant(0.));
+    constructProperty_z_location(Constant(0.));
+}
+
+std::vector<const Coordinate*>
+Scholz2015GeometryPathMovingPoint::getCoordinates() const {
+    std::vector<const Coordinate*> coordinates;
+    const auto& socket = getSocket<Coordinate>("coordinates");
+    for (unsigned i = 0; i < socket.getNumConnectees(); ++i) {
+        coordinates.push_back(&socket.getConnectee(i));
+    }
+    return coordinates;
+}
+
+SimTK::CableSpanStation
+Scholz2015GeometryPathMovingPoint::createCableSpanStation() const {
+    SimTK::Array_<SimTK::MobilizedBodyIndex> coordBodies;
+    SimTK::Array_<SimTK::MobilizerQIndex> coordIndices;
+    for (const Coordinate* coord : getCoordinates()) {
+        coordBodies.push_back(coord->getBodyIndex());
+        coordIndices.push_back(coord->getMobilizerQIndex());
+    }
+    return SimTK::CableSpanStation(
+            std::make_shared<MovingPointFunction>(
+                    getParentFrame().findTransformInBaseFrame(),
+                    get_x_location(), get_y_location(), get_z_location()),
+            coordBodies, coordIndices);
+}
+
+void Scholz2015GeometryPathMovingPoint::extendFinalizeFromProperties() {
+    Super::extendFinalizeFromProperties();
+    const int numCoordinates = (int)getSocket("coordinates").getNumConnectees();
+    for (const Function* function : {&get_x_location(), &get_y_location(),
+                 &get_z_location()}) {
+        OPENSIM_THROW_IF_FRMOBJ(
+                function->getArgumentSize() != numCoordinates, Exception,
+                "Expected the location functions to take one argument per "
+                "coordinate ({}), but function '{}' takes {}.",
+                numCoordinates, function->getName(),
+                function->getArgumentSize());
+    }
 }
 
 //=============================================================================
@@ -77,45 +214,75 @@ void Scholz2015GeometryPath::appendPathPoint(const PhysicalFrame& frame,
             getProperty_path_elements().size() - 1);
     point.setName("path_point_" + std::to_string(getNumPathPoints() - 1));
 
-    // Set the path point's PathPoint.
-    PathPoint& pathPoint = point.upd_PathPoint();
-    pathPoint.set_location(location);
-    pathPoint.setParentFrame(frame);
+    // Set the path point's frame and location.
+    point.connectSocket_parent_frame(frame);
+    point.set_location(location);
 
     // Call finalizeFromProperties() to ensure that the path point is recognized
     // as a subcomponent.
     finalizeFromProperties();
 }
 
-const PathPoint& Scholz2015GeometryPath::getOrigin() const {
+void Scholz2015GeometryPath::appendPathPoint(const PhysicalFrame& frame,
+        const Function& xLocation, const Function& yLocation,
+        const Function& zLocation,
+        const std::vector<std::string>& coordinatePaths) {
+
+    // Construct the moving path point and validate its location functions
+    // before appending it, so that the path is left unchanged if they are
+    // invalid.
+    Scholz2015GeometryPathMovingPoint newPoint;
+    newPoint.set_x_location(xLocation);
+    newPoint.set_y_location(yLocation);
+    newPoint.set_z_location(zLocation);
+    for (const auto& path : coordinatePaths) {
+        newPoint.updSocket("coordinates").appendConnecteePath(path);
+    }
+    newPoint.finalizeFromProperties();
+
+    // Append the path point, then set its name and frame.
+    append_path_elements(newPoint);
+    auto& point = updElement<Scholz2015GeometryPathMovingPoint>(
+            getProperty_path_elements().size() - 1);
+    point.setName("path_point_" + std::to_string(getNumPathPoints() - 1));
+    point.connectSocket_parent_frame(frame);
+
+    // Call finalizeFromProperties() to ensure that the path point is recognized
+    // as a subcomponent.
+    finalizeFromProperties();
+}
+
+const Scholz2015GeometryPathAbstractPoint&
+Scholz2015GeometryPath::getOrigin() const {
     OPENSIM_THROW_IF_FRMOBJ(getNumPathPoints() == 0, Exception,
             "Tried retrieving the origin point, but the path contains no path "
             "points.");
 
-    const auto* point = tryGetElement<Scholz2015GeometryPathPoint>(0);
+    const auto* point = tryGetElement<Scholz2015GeometryPathAbstractPoint>(0);
     OPENSIM_THROW_IF_FRMOBJ(point == nullptr, Exception,
             "Tried retrieving the origin point, but the first element in the "
             "path is not a path point.");
 
-    return point->getPathPoint();
+    return *point;
 }
 
-const PathPoint& Scholz2015GeometryPath::getInsertion() const {
+const Scholz2015GeometryPathAbstractPoint&
+Scholz2015GeometryPath::getInsertion() const {
     OPENSIM_THROW_IF_FRMOBJ(getNumPathPoints() < 2, Exception,
             "Tried retrieving the insertion point, but the path contains less "
             "than two path points.");
 
-    const auto* point = tryGetElement<Scholz2015GeometryPathPoint>(
+    const auto* point = tryGetElement<Scholz2015GeometryPathAbstractPoint>(
             getProperty_path_elements().size() - 1);
     OPENSIM_THROW_IF_FRMOBJ(point == nullptr, Exception,
             "Tried retrieving the insertion point, but the last element in the "
             "path is not a path point.");
 
-    return point->getPathPoint();
+    return *point;
 }
 
-const PathPoint& Scholz2015GeometryPath::getPathPoint(
-        int pathPointIndex) const {
+const Scholz2015GeometryPathAbstractPoint&
+Scholz2015GeometryPath::getPathPoint(int pathPointIndex) const {
     OPENSIM_THROW_IF_FRMOBJ(
             pathPointIndex < 0 || pathPointIndex >= getNumPathPoints(),
             Exception,
@@ -124,9 +291,10 @@ const PathPoint& Scholz2015GeometryPath::getPathPoint(
 
     int count = 0;
     for (int i = 0; i < getNumPathElements(); ++i) {
-        if (const auto* point = tryGetElement<Scholz2015GeometryPathPoint>(i)) {
+        if (const auto* point =
+                    tryGetElement<Scholz2015GeometryPathAbstractPoint>(i)) {
             if (count == pathPointIndex) {
-                return point->getPathPoint();
+                return *point;
             }
             ++count;
         }
@@ -135,6 +303,35 @@ const PathPoint& Scholz2015GeometryPath::getPathPoint(
     // We should never reach this point.
     OPENSIM_THROW_FRMOBJ(Exception,
             "Path point index {} could not be found.", pathPointIndex);
+}
+
+SimTK::Vec3 Scholz2015GeometryPath::calcOriginLocationInGround(
+        const SimTK::State& s) const {
+    return getOrigin().getParentFrame().getMobilizedBody()
+            .findStationLocationInGround(s,
+                    getCableSpan().calcOriginStation(s));
+}
+
+SimTK::Vec3 Scholz2015GeometryPath::calcInsertionLocationInGround(
+        const SimTK::State& s) const {
+    return getInsertion().getParentFrame().getMobilizedBody()
+            .findStationLocationInGround(s,
+                    getCableSpan().calcTerminationStation(s));
+}
+
+SimTK::Vec3 Scholz2015GeometryPath::calcViaPointLocationInGround(
+        const SimTK::State& s, int viaPointIndex) const {
+    OPENSIM_THROW_IF_FRMOBJ(
+            viaPointIndex < 0 || viaPointIndex >= getNumViaPoints(),
+            Exception,
+            "Index {} is out of range. There are {} via points in the path.",
+            viaPointIndex, getNumViaPoints());
+
+    const auto& [ix, eltIx] = _viaPointIndexes.at(viaPointIndex);
+    const auto& point = getElement<Scholz2015GeometryPathAbstractPoint>(eltIx);
+    return point.getParentFrame().getMobilizedBody()
+            .findStationLocationInGround(s,
+                    getCableSpan().calcViaPointStation(s, ix));
 }
 
 void Scholz2015GeometryPath::appendObstacle(
@@ -167,11 +364,15 @@ const SimTK::Vec3& Scholz2015GeometryPath::getContactHint(
 int Scholz2015GeometryPath::getNumPathPoints() const {
     int count = 0;
     for (int i = 0; i < getNumPathElements(); ++i) {
-        if (tryGetElement<Scholz2015GeometryPathPoint>(i) != nullptr) {
+        if (tryGetElement<Scholz2015GeometryPathAbstractPoint>(i) != nullptr) {
             ++count;
         }
     }
     return count;
+}
+
+int Scholz2015GeometryPath::getNumViaPoints() const {
+    return std::max(0, getNumPathPoints() - 2);
 }
 
 int Scholz2015GeometryPath::getNumObstacles() const {
@@ -272,6 +473,22 @@ findIndependentCoordinates(const SimTK::State& s) const {
             }
         }
     }
+
+    // Moving path points also depend on the coordinates of their location
+    // functions.
+    for (int ielt = 0; ielt < getNumPathElements(); ++ielt) {
+        const auto* point =
+                tryGetElement<Scholz2015GeometryPathMovingPoint>(ielt);
+        if (!point) { continue; }
+        for (const Coordinate* coord : point->getCoordinates()) {
+            ComponentPath path(coord->getAbsolutePathString());
+            if (!coord->isConstrained(s) &&
+                    std::find(coordinates.begin(), coordinates.end(), path) ==
+                            coordinates.end()) {
+                coordinates.push_back(path);
+            }
+        }
+    }
     return coordinates;
 }
 
@@ -306,16 +523,16 @@ void Scholz2015GeometryPath::produceForces(const SimTK::State& state,
     }
 
     const SimTK::CableSpan& cable = getCableSpan();
-    const PathPoint& origin = getOrigin();
-    const PathPoint& insertion = getInsertion();
+    const auto& origin = getOrigin();
+    const auto& insertion = getInsertion();
 
     // Force applied at path origin point.
     // CableSpan::calcOriginTangentDirection() returns the tangent direction of
     // the cable at origin point, pointing away from the origin in the direction
     // of the tension force.
     forceConsumer.consumePointForce(state,
-            origin.getParentFrame(),
-            origin.getLocation(state),
+            origin.findBaseFrame(),
+            cable.calcOriginStation(state),
             tension * cable.calcOriginTangentDirection(state));
 
 
@@ -367,10 +584,10 @@ void Scholz2015GeometryPath::produceForces(const SimTK::State& state,
                 cable.calcViaPointOutgoingTangentDirection(state, ix);
 
         // Consume the forces applied at the via point.
-        const PathPoint& point =
-            getElement<Scholz2015GeometryPathPoint>(eltIx).getPathPoint();
-        const auto& frame = point.getParentFrame();
-        const auto& location = point.getLocation(state);
+        const auto& point =
+                getElement<Scholz2015GeometryPathAbstractPoint>(eltIx);
+        const auto& frame = point.findBaseFrame();
+        const SimTK::Vec3 location = cable.calcViaPointStation(state, ix);
         forceConsumer.consumePointForce(state, frame, location, tension * t_P);
         forceConsumer.consumePointForce(state, frame, location, tension * t_Q);
     }
@@ -380,9 +597,28 @@ void Scholz2015GeometryPath::produceForces(const SimTK::State& state,
     // direction of the cable at insertion point, pointing towards the insertion
     // in the opposite direction of the tension force.
     forceConsumer.consumePointForce(state,
-            insertion.getParentFrame(),
-            insertion.getLocation(state),
+            insertion.findBaseFrame(),
+            cable.calcTerminationStation(state),
             -tension * cable.calcTerminationTangentDirection(state));
+
+    // Add in mobility forces that account for the work done by moving path
+    // points.
+    const SimTK::Array_<SimTK::MobilizedBodyIndex> bodies =
+            cable.getMovingStationBodies();
+    if (!bodies.empty()) {
+        SimTK::Vector mobilityForces(state.getNU(), 0.);
+        cable.applyMobilityForces(state, tension, mobilityForces);
+        const auto& matter = getModel().getMatterSubsystem();
+        for (SimTK::MobilizedBodyIndex mbx : bodies) {
+            const SimTK::MobilizedBody& mobod = matter.getMobilizedBody(mbx);
+            const int firstU = mobod.getFirstUIndex(state);
+            for (SimTK::MobilizerUIndex iu(0); iu < mobod.getNumU(state);
+                    ++iu) {
+                forceConsumer.consumeMobilityForce(state, mbx, iu,
+                        mobilityForces[firstU + iu]);
+            }
+        }
+    }
 }
 
 //=============================================================================
@@ -396,11 +632,11 @@ void Scholz2015GeometryPath::extendConnectToModel(Model& model) {
             "{} path point(s) were found. Use addPathPoint() to add a path "
             "point to the path.", getNumPathPoints());
     OPENSIM_THROW_IF_FRMOBJ(
-            tryGetElement<Scholz2015GeometryPathPoint>(0) == nullptr,
+            tryGetElement<Scholz2015GeometryPathAbstractPoint>(0) == nullptr,
             Exception, "Expected the first element of the path to be a path "
             "point, but it is an obstacle.");
     OPENSIM_THROW_IF_FRMOBJ(
-            tryGetElement<Scholz2015GeometryPathPoint>(
+            tryGetElement<Scholz2015GeometryPathAbstractPoint>(
                     getNumPathElements() - 1) == nullptr,
             Exception, "Expected the last element of the path to be a path "
             "point, but it is an obstacle.");
@@ -416,21 +652,21 @@ void Scholz2015GeometryPath::extendAddToSystem(
     _viaPointIndexes.clear();
     _obstacleIndexes.clear();
 
-    const PathPoint& origin = getOrigin();
-    const PathPoint& insertion = getInsertion();
+    const Scholz2015GeometryPathAbstractPoint& origin = getOrigin();
+    const Scholz2015GeometryPathAbstractPoint& insertion = getInsertion();
     SimTK::CableSubsystem& cables = system.updCableSubsystem();
     SimTK::CableSpan cable(cables,
         origin.getParentFrame().getMobilizedBodyIndex(),
-        origin.get_location(),
+        origin.createCableSpanStation(),
         insertion.getParentFrame().getMobilizedBodyIndex(),
-        insertion.get_location());
+        insertion.createCableSpanStation());
 
     for (int ielt = 1; ielt < getProperty_path_elements().size() - 1; ++ielt) {
         if (const auto* point =
-                    tryGetElement<Scholz2015GeometryPathPoint>(ielt)) {
+                    tryGetElement<Scholz2015GeometryPathAbstractPoint>(ielt)) {
             SimTK::CableSpanViaPointIndex ix = cable.addViaPoint(
-                point->getPathPoint().getParentFrame().getMobilizedBodyIndex(),
-                point->getPathPoint().get_location());
+                point->getParentFrame().getMobilizedBodyIndex(),
+                point->createCableSpanStation());
             _viaPointIndexes.emplace_back(std::make_pair(ix, ielt));
         } else if (const auto* obstacle =
                     tryGetElement<Scholz2015GeometryPathObstacle>(ielt)) {

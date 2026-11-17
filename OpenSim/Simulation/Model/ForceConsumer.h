@@ -26,6 +26,7 @@
 
 #include <SimTKcommon/SmallMatrix.h>              // for `SimTK::Vec3`
 #include <SimTKcommon/internal/MassProperties.h>  // for `SimTK::SpatialVec`
+#include <simbody/internal/common.h>  // for `SimTK::MobilizedBodyIndex`, `SimTK::MobilizerUIndex`
 
 namespace OpenSim { class Coordinate; }
 namespace OpenSim { class PhysicalFrame; }
@@ -72,6 +73,32 @@ public:
         double force)
     {
         implConsumeGeneralizedForce(state, coord, force);
+    }
+
+    /**
+     * Consumes a mobility force. That is, a generalized force applied to one of
+     * the mobilities (generalized speeds) of a mobilized body.
+     *
+     * Callers should prefer calling `consumeGeneralizedForce` when the force is
+     * associated with a `Coordinate`. This method is for forces that are computed
+     * directly in Simbody's mobility space (e.g., by
+     * `SimTK::CableSpan::applyMobilityForces`), where the caller does not know
+     * which `Coordinate`s the forces apply to.
+     *
+     * This is the `ForceConsumer`'s dual to `SimTK::SimbodyMatterSubsystem::addInMobilityForce`
+     *
+     * @param state                 the state that was used to evaluate the force
+     * @param mobilizedBodyIndex    the mobilized body whose mobility the force applies to
+     * @param mobilizerUIndex       the index of the mobility within the mobilized body's mobilizer
+     * @param force                 the (scalar) mobility force
+     */
+    void consumeMobilityForce(
+        const SimTK::State& state,
+        SimTK::MobilizedBodyIndex mobilizedBodyIndex,
+        SimTK::MobilizerUIndex mobilizerUIndex,
+        double force)
+    {
+        implConsumeMobilityForce(state, mobilizedBodyIndex, mobilizerUIndex, force);
     }
 
     /**
@@ -147,6 +174,22 @@ private:
     virtual void implConsumeGeneralizedForce(
         const SimTK::State& state,
         const Coordinate& coord,
+        double force)
+    {}
+
+    /**
+     * Subclasses of `ForceConsumer` may implement this method. There are no expectations
+     * on how an implementation should handle a call to this function.
+     *
+     * @param state                 the state that was used to evaluate the force
+     * @param mobilizedBodyIndex    the mobilized body whose mobility the force applies to
+     * @param mobilizerUIndex       the index of the mobility within the mobilized body's mobilizer
+     * @param force                 the (scalar) mobility force
+     */
+    virtual void implConsumeMobilityForce(
+        const SimTK::State& state,
+        SimTK::MobilizedBodyIndex mobilizedBodyIndex,
+        SimTK::MobilizerUIndex mobilizerUIndex,
         double force)
     {}
 
