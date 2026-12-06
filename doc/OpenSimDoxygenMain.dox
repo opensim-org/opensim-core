@@ -54,7 +54,8 @@ for example, writing a C++ plugin or creating new Components.  Therefore, this
 site contains documentation for protected methods that you might need to
 implement. If you simply want to make use of the API in MATLAB or Python, then
 this documentation contains excessive information and you should check
-out the *user* API documentation.
+out the [Scripting and Development](https://opensimconfluence.atlassian.net/wiki/spaces/OpenSim/pages/53089342/Scripting+and+Development)
+documentation.
 
 \else
 
