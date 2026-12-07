@@ -25,11 +25,15 @@
 #include <OpenSim/Actuators/Millard2012EquilibriumMuscle.h>
 #include <OpenSim/Common/CommonUtilities.h>
 #include <OpenSim/Common/Constant.h>
+#include <OpenSim/Common/LinearFunction.h>
 #include <OpenSim/Simulation/Control/PrescribedController.h>
 #include <OpenSim/Simulation/Manager/Manager.h>
 #include <OpenSim/Simulation/Model/Model.h>
 #include <OpenSim/Simulation/Model/PathSpring.h>
 #include <OpenSim/Simulation/Model/Scholz2015GeometryPath.h>
+#include <OpenSim/Simulation/MomentArmSolver.h>
+#include <OpenSim/Simulation/SimbodyEngine/CoordinateCouplerConstraint.h>
+#include <OpenSim/Simulation/SimbodyEngine/EllipsoidJoint.h>
 #include <OpenSim/Simulation/SimbodyEngine/SliderJoint.h>
 #include <OpenSim/Simulation/SimbodyEngine/FreeJoint.h>
 #include <OpenSim/Simulation/SimbodyEngine/PinJoint.h>
@@ -291,6 +295,118 @@ TEST_CASE("Moment arms") {
                 Catch::Matchers::WithinAbs(0.0, 1e-6));
         CHECK_THAT(path->computeMomentArm(state, coord),
                 Catch::Matchers::WithinRel(offset, 1e-6));
+    }
+}
+
+// The moment arms of a path should be equal to r = -dL/dq, where q is the
+// coordinate value, also for joints whose generalized speeds are not the time
+// derivatives of their coordinates (u != qdot), and should include the
+// coupling of coordinates via constraints.
+TEST_CASE("Moment arms with u != qdot and coupled coordinates") {
+
+    // Central finite difference of the path length with respect to a set of
+    // coordinate values, which change at the given rates.
+    const auto calcLengthDerivative = [](const Model& model, SimTK::State state,
+            const Scholz2015GeometryPath& path,
+            const std::vector<std::pair<const Coordinate*, double>>& rates) {
+        const double h = 1e-6;
+        std::vector<double> lengths;
+        for (double sign : {1.0, -1.0}) {
+            SimTK::State s = state;
+            for (const auto& [coordinate, rate] : rates) {
+                coordinate->setValue(s, coordinate->getValue(state) +
+                        sign * h * rate, false);
+            }
+            model.realizePosition(s);
+            lengths.push_back(path.getLength(s));
+        }
+        return (lengths[0] - lengths[1]) / (2 * h);
+    };
+
+    SECTION("EllipsoidJoint") {
+        // A body connected to ground with an EllipsoidJoint, whose generalized
+        // speeds are angular velocity components (u != qdot).
+        Model model;
+        model.setGravity(SimTK::Vec3(0));
+        auto* body = new Body("body", 1.0, SimTK::Vec3(0),
+                SimTK::Inertia::brick(SimTK::Vec3(0.05)));
+        model.addBody(body);
+        auto* joint = new EllipsoidJoint("ellipsoid", model.getGround(),
+                SimTK::Vec3(0), SimTK::Vec3(-SimTK::Pi / 2., 0, 0), *body,
+                SimTK::Vec3(0), SimTK::Vec3(0), SimTK::Vec3(0.5, 0.5, 0.3));
+        model.addJoint(joint);
+
+        auto* path = new Scholz2015GeometryPath();
+        path->setName("path");
+        path->appendPathPoint(model.getGround(), SimTK::Vec3(0.1, 0.1, 0.2));
+        path->appendPathPoint(*body, SimTK::Vec3(0.05, 0.05, 0.05));
+        model.addComponent(path);
+
+        SimTK::State state = model.initSystem();
+        const double values[] = {-0.5, 0.4, 0.6};
+        for (int i = 0; i < 3; ++i) {
+            joint->get_coordinates(i).setValue(state, values[i], false);
+        }
+        model.realizePosition(state);
+
+        // The moment arms with respect to the coordinate speeds, which are
+        // computed by MomentArmSolver, differ for some coordinates.
+        MomentArmSolver solver(model);
+        bool differs = false;
+        for (int i = 0; i < 3; ++i) {
+            const Coordinate& coordinate = joint->get_coordinates(i);
+            const double expected = -calcLengthDerivative(model, state, *path,
+                    {{&coordinate, 1.0}});
+            const double momentArm = path->computeMomentArm(state, coordinate);
+            CAPTURE(coordinate.getName());
+            CHECK_THAT(momentArm, Catch::Matchers::WithinAbs(expected, 1e-8));
+            differs |= std::abs(
+                    solver.solve(state, coordinate, *path) - momentArm) > 1e-3;
+        }
+        CHECK(differs);
+    }
+
+    SECTION("Coupled coordinates") {
+        // A double pendulum with the second coordinate coupled to the first
+        // coordinate: q1 = 0.5 * q0.
+        Model model = ModelFactory::createDoublePendulum();
+        auto* constraint = new CoordinateCouplerConstraint();
+        constraint->setName("coupler");
+        constraint->setIndependentCoordinateNames(Array<std::string>("q0", 1));
+        constraint->setDependentCoordinateName("q1");
+        constraint->setFunction(LinearFunction(0.5, 0.0));
+        model.addConstraint(constraint);
+
+        auto* path = new Scholz2015GeometryPath();
+        path->setName("path");
+        path->appendPathPoint(model.getGround(), SimTK::Vec3(0.2, 0.3, 0.));
+        path->appendPathPoint(model.getComponent<Body>("/bodyset/b1"),
+                SimTK::Vec3(-0.5, 0.1, 0.));
+        model.addComponent(path);
+
+        SimTK::State state = model.initSystem();
+        const Coordinate& q0 = model.getCoordinateSet().get("q0");
+        const Coordinate& q1 = model.getCoordinateSet().get("q1");
+        q0.setValue(state, 0.3, false);
+        q1.setValue(state, 0.15, false);
+        model.realizePosition(state);
+
+        const double expected = -calcLengthDerivative(model, state, *path,
+                {{&q0, 1.0}, {&q1, 0.5}});
+        const double momentArm = path->computeMomentArm(state, q0);
+        CHECK_THAT(momentArm, Catch::Matchers::WithinAbs(expected, 1e-8));
+        // With u = qdot, MomentArmSolver gives the same moment arm.
+        CHECK_THAT(MomentArmSolver(model).solve(state, q0, *path),
+                Catch::Matchers::WithinAbs(momentArm, 1e-8));
+        // The coupling matters.
+        CHECK(std::abs(momentArm + calcLengthDerivative(model, state, *path,
+                {{&q0, 1.0}})) > 1e-3);
+
+        // Locking the coordinate does not change its moment arm.
+        q0.setLocked(state, true);
+        model.realizePosition(state);
+        CHECK_THAT(path->computeMomentArm(state, q0),
+                Catch::Matchers::WithinAbs(momentArm, 1e-10));
     }
 }
 

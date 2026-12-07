@@ -211,15 +211,95 @@ double Scholz2015GeometryPath::getLengtheningSpeed(
     return getCableSpan().calcLengthDot(s);
 }
 
+namespace {
+    // Compute the coordinate rates (qdot) of the motion produced by a unit rate
+    // of the given coordinate, taking into account the coordinates coupled to
+    // it via constraints. The coupled motion is the generalized speed u
+    // closest to u0 = NInv * e_i (the speeds for which qdot = e_i) that
+    // satisfies the enabled velocity-level constraints, G u = 0, in the norm
+    // weighted by the State's u weights, which is the problem solved by
+    // SimTK::System::projectU(). The constraints that lock or prescribe the
+    // coordinate itself are ignored. The result is scaled such that the rate
+    // of the coordinate is one.
+    SimTK::Vector computeCoupledCoordinateRates(const SimTK::State& s,
+            const SimTK::SimbodyMatterSubsystem& matter,
+            const Coordinate& coord) {
+        const SimTK::QIndex qIndex = coord.getQIndex(s);
+        const int nu = s.getNU();
+
+        // The speeds for which qdot = e_i.
+        SimTK::Vector qdot(s.getNQ(), 0.0);
+        qdot[qIndex] = 1.0;
+        SimTK::Vector u0;
+        matter.multiplyByNInv(s, false, qdot, u0);
+
+        // The rows of the constraint Jacobian G for the velocity-level
+        // (holonomic and nonholonomic) constraint equations, which are the
+        // first rows of G, excluding the rows of the ignored constraints.
+        const int numVelocityRows = s.getNUErr();
+        std::vector<bool> keepRow(numVelocityRows, true);
+        for (const auto& index : coord.getLockAndPrescribeConstraintIndices()) {
+            const SimTK::Constraint& constraint = matter.getConstraint(index);
+            if (constraint.isDisabled(s)) { continue; }
+            int mp, mv, ma;
+            constraint.getNumConstraintEquationsInUse(s, mp, mv, ma);
+            SimTK::MultiplierIndex px0, vx0, ax0;
+            constraint.getIndexOfMultipliersInUse(s, px0, vx0, ax0);
+            for (int i = 0; i < mp; ++i) { keepRow[px0 + i] = false; }
+            for (int i = 0; i < mv; ++i) { keepRow[vx0 + i] = false; }
+        }
+        std::vector<int> rows;
+        for (int i = 0; i < numVelocityRows; ++i) {
+            if (keepRow[i]) { rows.push_back(i); }
+        }
+
+        // Find the speeds u closest to u0 that satisfy G u = 0, minimizing
+        // ||W (u - u0)|| with the u weights W (as in projectU()). With
+        // z = W (u - u0), this is the minimum-norm solution of
+        // G W^-1 z = -G u0.
+        SimTK::Vector u = u0;
+        if (!rows.empty()) {
+            SimTK::Matrix G;
+            matter.calcG(s, G);
+            const SimTK::Vector& weights = s.getUWeights();
+            SimTK::Matrix A((int)rows.size(), nu);
+            SimTK::Vector b((int)rows.size());
+            for (int i = 0; i < (int)rows.size(); ++i) {
+                for (int j = 0; j < nu; ++j) {
+                    A(i, j) = G(rows[i], j) / weights[j];
+                }
+                b[i] = -(G.row(rows[i]) * u0);
+            }
+            SimTK::Vector z;
+            SimTK::FactorQTZ(A).solve(b, z);
+            for (int j = 0; j < nu; ++j) {
+                u[j] += z[j] / weights[j];
+            }
+        }
+
+        // The coupled motion in q-space, scaled such that the rate of the
+        // coordinate is one.
+        matter.multiplyByN(s, false, u, qdot);
+        OPENSIM_THROW_IF(std::abs(qdot[qIndex]) < 1e-10, Exception,
+                "Coordinate '{}' cannot move without violating the "
+                "constraints.", coord.getName());
+        qdot /= qdot[qIndex];
+        return qdot;
+    }
+}
+
 double Scholz2015GeometryPath::computeMomentArm(const SimTK::State& s,
         const Coordinate& coord) const {
 
-    if (!_maSolver) {
-        const_cast<Self*>(this)->_maSolver.reset(
-            new MomentArmSolver(getModel()));
-    }
+    // The moment arms with respect to all generalized coordinates,
+    // r = -dL/dq, with all other coordinates held fixed.
+    SimTK::Vector momentArms;
+    getCableSpan().calcMomentArms(s, momentArms);
 
-    return _maSolver->solve(s, coord,  *this);
+    // The moment arm with respect to the coordinate, including the coupling
+    // of other coordinates via constraints.
+    return ~computeCoupledCoordinateRates(s, getModel().getMatterSubsystem(),
+            coord) * momentArms;
 }
 
 bool Scholz2015GeometryPath::isVisualPath() const {

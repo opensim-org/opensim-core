@@ -460,6 +460,14 @@ public:
     // @{
     double getLength(const SimTK::State& s) const override;
     double getLengtheningSpeed(const SimTK::State& s) const override;
+    /**
+     * Compute the moment arm of the path with respect to a coordinate, defined
+     * as r = -dL/dq, including the coupling of other coordinates to the
+     * coordinate via kinematic constraints. The moment arm is with respect to
+     * the coordinate value (q), which differs from the moment arm with respect
+     * to the coordinate speed (u) for joints with u != qdot (e.g.,
+     * EllipsoidJoint).
+     */
     double computeMomentArm(const SimTK::State& s,
             const Coordinate& coord) const override;
     bool isVisualPath() const override;
@@ -575,7 +583,6 @@ private:
             SimTK::CableSpanViaPointIndex, int>>;
     mutable SimTK::ResetOnCopy<ViaPointIndexes> _viaPointIndexes;
 
-    SimTK::ResetOnCopy<std::unique_ptr<MomentArmSolver> > _maSolver;
 };
 
 

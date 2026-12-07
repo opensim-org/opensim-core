@@ -27,6 +27,7 @@
 #include <OpenSim/Common/MultivariatePolynomialFunction.h>
 #include <OpenSim/Actuators/ModelFactory.h>
 #include <OpenSim/Simulation/Model/PathActuator.h>
+#include <OpenSim/Simulation/SimbodyEngine/EllipsoidJoint.h>
 
 #include <catch2/catch_all.hpp>
 
@@ -393,4 +394,63 @@ TEST_CASE("testFunctionBasedPath") {
         CHECK(coords[0].toString() == "/jointset/tx/tx");
         CHECK(coords[1].toString() == "/jointset/ty/ty");
     }
+}
+
+TEST_CASE("FunctionBasedPath with u != qdot") {
+
+    // A body connected to ground with an EllipsoidJoint, whose generalized
+    // speeds are angular velocity components (u != qdot).
+    Model model;
+    model.setGravity(SimTK::Vec3(0));
+    auto* body = new Body("body", 1.0, SimTK::Vec3(0),
+            SimTK::Inertia::brick(SimTK::Vec3(0.05)));
+    model.addBody(body);
+    auto* joint = new EllipsoidJoint("ellipsoid", model.getGround(),
+            SimTK::Vec3(0), SimTK::Vec3(0), *body, SimTK::Vec3(0),
+            SimTK::Vec3(0), SimTK::Vec3(0.5, 0.5, 0.3));
+    model.addJoint(joint);
+    model.finalizeConnections();
+
+    // A path whose length is a quadratic polynomial of the first and third
+    // coordinates of the joint only.
+    FunctionBasedPath fbPath;
+    fbPath.setName("path");
+    fbPath.setLengthFunction(MultivariatePolynomialFunction(
+            createVector({1.0, -0.3, -0.2, 0.2, 0.05, 0.1}), 2, 2));
+    fbPath.setCoordinatePaths({
+            joint->get_coordinates(0).getAbsolutePathString(),
+            joint->get_coordinates(2).getAbsolutePathString()});
+
+    auto* actu = new PathActuator();
+    actu->set_path(fbPath);
+    actu->setName("actuator");
+    actu->setOptimalForce(1);
+    model.addComponent(actu);
+    model.finalizeConnections();
+
+    const double tension = 0.91;
+    SimTK::State state = model.initSystem();
+    const double values[] = {-0.5, 0.4, 0.6};
+    const double speeds[] = {0.3, -0.7, 0.5};
+    for (int i = 0; i < 3; ++i) {
+        joint->get_coordinates(i).setValue(state, values[i], false);
+        joint->get_coordinates(i).setSpeedValue(state, speeds[i]);
+    }
+    actu->overrideActuation(state, true);
+    actu->setOverrideActuation(state, tension);
+    model.realizeDynamics(state);
+    REQUIRE((state.getQDot() - state.getU()).normRMS() > 1e-2);
+
+    // The mobility forces produced by the path must do the same virtual work
+    // as the tension, i.e., f_u . u = -tension * lengthening speed. This
+    // includes the mobility force for the second coordinate, which the path
+    // does not depend on, but which is coupled to the others via N.
+    const auto& path = actu->getPath();
+    const SimTK::Vector& mobilityForces =
+            model.getMultibodySystem().getMobilityForces(state,
+                    SimTK::Stage::Dynamics);
+    CHECK(std::abs(mobilityForces[joint->get_coordinates(1).getUIndex(state)])
+            > 1e-3);
+    CHECK_THAT(~mobilityForces * state.getU(),
+            WithinAbs(-tension * path.getLengtheningSpeed(state), 1e-10));
 }

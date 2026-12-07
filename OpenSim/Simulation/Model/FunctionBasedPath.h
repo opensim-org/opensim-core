@@ -221,6 +221,7 @@ private:
 
     // MEMBER VARIABLES
     std::vector<SimTK::ReferencePtr<const Coordinate>> _coordinates;
+    std::vector<SimTK::ReferencePtr<const Coordinate>> _jointCoordinates;
     std::unordered_map<std::string, int> _coordinateIndices;
     bool _computeMomentArms = false;
     bool _computeLengtheningSpeed = false;
