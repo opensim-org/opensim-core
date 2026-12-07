@@ -214,12 +214,36 @@ double Scholz2015GeometryPath::getLengtheningSpeed(
 double Scholz2015GeometryPath::computeMomentArm(const SimTK::State& s,
         const Coordinate& coord) const {
 
-    if (!_maSolver) {
-        const_cast<Self*>(this)->_maSolver.reset(
-            new MomentArmSolver(getModel()));
+    // The coordinate may also be prescribed by a SimTK::Motion on its
+    // mobilizer (e.g., from a PositionMotion), which Coordinate::isPrescribed()
+    // does not detect.
+    const SimTK::MobilizedBody& mobod =
+            getModel().getMatterSubsystem().getMobilizedBody(
+                    coord.getBodyIndex());
+    const bool hasEnabledMotion =
+            mobod.hasMotion() && !mobod.getMotion().isDisabled(s);
+
+    // If the coordinate is not locked or prescribed and the state is already
+    // realized to SimTK::Stage::Velocity, then we can compute the moment arm
+    // directly from the passed state.
+    if (!coord.getLocked(s) && !coord.isPrescribed(s) && !hasEnabledMotion &&
+            s.getSystemStage() >= SimTK::Stage::Velocity) {
+        return getCableSpan().calcMomentArm(s, coord.getQIndex(s));
     }
 
-    return _maSolver->solve(s, coord,  *this);
+    // Otherwise, we need to make a copy of the state to unlock the coordinate
+    // or disable prescribed motion. We also ensure that the auto-update
+    // discrete variables contain the previous path solution (e.g., from a
+    // warm start) so that the path solution is the same as the original state.
+    SimTK::State state = s;
+    state.autoUpdateDiscreteVariables();
+    coord.setLocked(state, false);
+    coord.setIsPrescribed(state, false);
+    if (hasEnabledMotion) {
+        mobod.getMotion().disable(state);
+    }
+    getModel().getMultibodySystem().realize(state, SimTK::Stage::Velocity);
+    return getCableSpan().calcMomentArm(state, coord.getQIndex(state));
 }
 
 bool Scholz2015GeometryPath::isVisualPath() const {

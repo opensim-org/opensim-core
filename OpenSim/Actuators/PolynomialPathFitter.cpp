@@ -386,7 +386,7 @@ void computePathLengthsAndMomentArms(
                 // This sample will be filtered out later on before fitting
                 // the polynomial coefficients.
                 try {
-                    model.realizePosition(state);
+                    model.realizeVelocity(state);
 
                     // Compute path length.
                     results(irow, 0) = path.getLength(state);
