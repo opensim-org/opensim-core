@@ -192,8 +192,8 @@ AddDependency(NAME       ezc3d
 
 AddDependency(NAME       simbody
               DEFAULT    ON
-              GIT_URL    https://github.com/simbody/simbody.git
-              GIT_TAG    eb21c4925afc139cba3b2a3ee7e43c768f2c9b38
+              GIT_URL    https://github.com/nickbianco/simbody.git
+              GIT_TAG    cable_span_moment_arms
               CMAKE_ARGS -DBUILD_EXAMPLES:BOOL=OFF
                          -DBUILD_TESTING:BOOL=OFF
                          ${SIMBODY_EXTRA_CMAKE_ARGS})
