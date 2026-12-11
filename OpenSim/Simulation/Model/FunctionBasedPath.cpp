@@ -27,6 +27,8 @@
 #include <OpenSim/Common/Assertion.h>
 #include <OpenSim/Simulation/Model/ForceConsumer.h>
 
+#include <algorithm>
+
 using namespace OpenSim;
 
 //=============================================================================
@@ -154,10 +156,23 @@ void FunctionBasedPath::produceForces(const SimTK::State& state,
         getCacheVariableValue<SimTK::Vector>(state, _momentArmsCV);
     OPENSIM_ASSERT_ALWAYS(momentArms.size() == (int)_coordinates.size());
 
-    // Produce mobility forces
+    // The moment arms are generalized forces per unit tension with respect to
+    // the coordinate values (q). Map them to mobility forces with respect to
+    // the coordinate speeds (u), f_u = ~N * f_q, which differ for joints with
+    // u != qdot.
+    SimTK::Vector forces_q(state.getNQ(), 0.0);
     for (int i = 0; i < (int)_coordinates.size(); ++i) {
-        forceConsumer.consumeGeneralizedForce(
-                state, *_coordinates[i], momentArms[i] * tension);
+        forces_q[_coordinates[i]->getQIndex(state)] = momentArms[i] * tension;
+    }
+    SimTK::Vector forces_u;
+    getModel().getMatterSubsystem().multiplyByN(state, true, forces_q,
+            forces_u);
+
+    // Produce mobility forces. The mobility forces are nonzero only for the
+    // coordinates of the joints of the path's coordinates.
+    for (const auto& coordinate : _mobilityForceCoordinates) {
+        forceConsumer.consumeGeneralizedForce(state, *coordinate,
+                forces_u[coordinate->getUIndex(state)]);
     }
 }
 
@@ -376,6 +391,22 @@ void FunctionBasedPath::extendConnectToModel(Model& model) {
 
         _coordinates.emplace_back(
                 &model.getComponent<const Coordinate>(coordinatePath));
+    }
+
+    // Collect the coordinates which receive the mobility forces produced by the
+    // path (i.e., all coordinates of the joints of the path's coordinates).
+    _mobilityForceCoordinates.clear();
+    for (const auto& coordinate : _coordinates) {
+        const Joint& joint = coordinate->getJoint();
+        for (int i = 0; i < joint.numCoordinates(); ++i) {
+            const Coordinate* jointCoordinate = &joint.get_coordinates(i);
+            const auto it = std::find_if(_mobilityForceCoordinates.begin(),
+                    _mobilityForceCoordinates.end(), [&](const auto& c) {
+                        return c.get() == jointCoordinate; });
+            if (it == _mobilityForceCoordinates.end()) {
+                _mobilityForceCoordinates.emplace_back(jointCoordinate);
+            }
+        }
     }
 }
 void FunctionBasedPath::extendAddToSystem(

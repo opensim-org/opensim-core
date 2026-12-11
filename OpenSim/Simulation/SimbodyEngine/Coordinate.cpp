@@ -497,6 +497,18 @@ bool Coordinate::isConstrained(const SimTK::State& s) const
     return (getLocked(s) || isPrescribed(s) || isDependent(s));
 }
 
+SimTK::QIndex Coordinate::getQIndex(const SimTK::State& s) const
+{
+    return SimTK::QIndex(_model->getMatterSubsystem()
+            .getMobilizedBody(_bodyIndex).getFirstQIndex(s) + _mobilizerQIndex);
+}
+
+SimTK::UIndex Coordinate::getUIndex(const SimTK::State& s) const
+{
+    return SimTK::UIndex(_model->getMatterSubsystem()
+            .getMobilizedBody(_bodyIndex).getFirstUIndex(s) + _mobilizerQIndex);
+}
+
 
 //-----------------------------------------------------------------------------
 // LOCK

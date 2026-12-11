@@ -25,11 +25,15 @@
 #include <OpenSim/Actuators/Millard2012EquilibriumMuscle.h>
 #include <OpenSim/Common/CommonUtilities.h>
 #include <OpenSim/Common/Constant.h>
+#include <OpenSim/Common/LinearFunction.h>
 #include <OpenSim/Simulation/Control/PrescribedController.h>
 #include <OpenSim/Simulation/Manager/Manager.h>
 #include <OpenSim/Simulation/Model/Model.h>
 #include <OpenSim/Simulation/Model/PathSpring.h>
 #include <OpenSim/Simulation/Model/Scholz2015GeometryPath.h>
+#include <OpenSim/Simulation/PositionMotion.h>
+#include <OpenSim/Simulation/SimbodyEngine/CoordinateCouplerConstraint.h>
+#include <OpenSim/Simulation/SimbodyEngine/EllipsoidJoint.h>
 #include <OpenSim/Simulation/SimbodyEngine/SliderJoint.h>
 #include <OpenSim/Simulation/SimbodyEngine/FreeJoint.h>
 #include <OpenSim/Simulation/SimbodyEngine/PinJoint.h>
@@ -292,6 +296,169 @@ TEST_CASE("Moment arms") {
         CHECK_THAT(path->computeMomentArm(state, coord),
                 Catch::Matchers::WithinRel(offset, 1e-6));
     }
+}
+
+// The moment arm of a path with respect to a coordinate q_i, computed with the
+// generalized force method, r_i = ~f * C_i / s (see Scholz2015GeometryPath),
+// should equal the negative change in path length per unit change in q_i, with
+// the coordinates coupled to q_i via constraints changing accordingly. This
+// should hold also for joints whose generalized speeds are not the time
+// derivatives of their coordinates (u != qdot).
+TEST_CASE("Moment arms with u != qdot and coupled coordinates") {
+
+    // Central finite difference of the path length with respect to a set of
+    // coordinate values, which change at the given rates.
+    const auto calcLengthDerivative = [](const Model& model, SimTK::State state,
+            const Scholz2015GeometryPath& path,
+            const std::vector<std::pair<const Coordinate*, double>>& rates) {
+        const double h = 1e-6;
+        std::vector<double> lengths;
+        for (double sign : {1.0, -1.0}) {
+            SimTK::State s = state;
+            for (const auto& [coordinate, rate] : rates) {
+                coordinate->setValue(s, coordinate->getValue(state) +
+                        sign * h * rate, false);
+            }
+            model.realizePosition(s);
+            lengths.push_back(path.getLength(s));
+        }
+        return (lengths[0] - lengths[1]) / (2 * h);
+    };
+
+    SECTION("EllipsoidJoint") {
+        // A body connected to ground with an EllipsoidJoint, whose generalized
+        // speeds are angular velocity components (u != qdot).
+        Model model;
+        model.setGravity(SimTK::Vec3(0));
+        auto* body = new Body("body", 1.0, SimTK::Vec3(0),
+                SimTK::Inertia::brick(SimTK::Vec3(0.05)));
+        model.addBody(body);
+        auto* joint = new EllipsoidJoint("ellipsoid", model.getGround(),
+                SimTK::Vec3(0), SimTK::Vec3(-SimTK::Pi / 2., 0, 0), *body,
+                SimTK::Vec3(0), SimTK::Vec3(0), SimTK::Vec3(0.5, 0.5, 0.3));
+        model.addJoint(joint);
+
+        auto* path = new Scholz2015GeometryPath();
+        path->setName("path");
+        path->appendPathPoint(model.getGround(), SimTK::Vec3(0.1, 0.1, 0.2));
+        path->appendPathPoint(*body, SimTK::Vec3(0.05, 0.05, 0.05));
+        model.addComponent(path);
+
+        SimTK::State state = model.initSystem();
+        const double values[] = {-0.5, 0.4, 0.6};
+        for (int i = 0; i < 3; ++i) {
+            joint->get_coordinates(i).setValue(state, values[i], false);
+        }
+        model.realizePosition(state);
+
+        // Without constraints, C_i moves q_i alone, so the moment arm is the
+        // negative change in path length per unit change in q_i.
+        for (int i = 0; i < 3; ++i) {
+            const Coordinate& coordinate = joint->get_coordinates(i);
+            const double expected = -calcLengthDerivative(model, state, *path,
+                    {{&coordinate, 1.0}});
+            CAPTURE(coordinate.getName());
+            CHECK_THAT(path->computeMomentArm(state, coordinate),
+                    Catch::Matchers::WithinAbs(expected, 1e-8));
+        }
+    }
+
+    SECTION("Coupled coordinates") {
+        // A double pendulum with the second coordinate coupled to the first
+        // coordinate: q1 = 0.5 * q0.
+        Model model = ModelFactory::createDoublePendulum();
+        auto* constraint = new CoordinateCouplerConstraint();
+        constraint->setName("coupler");
+        constraint->setIndependentCoordinateNames(Array<std::string>("q0", 1));
+        constraint->setDependentCoordinateName("q1");
+        constraint->setFunction(LinearFunction(0.5, 0.0));
+        model.addConstraint(constraint);
+
+        // Configure a Scholz2015GeometryPath that spans the coupled
+        // coordinates.
+        auto* path = new Scholz2015GeometryPath();
+        path->setName("path");
+        path->appendPathPoint(model.getGround(), SimTK::Vec3(0.2, 0.3, 0.));
+        path->appendPathPoint(model.getComponent<Body>("/bodyset/b1"),
+                SimTK::Vec3(-0.5, 0.1, 0.));
+        model.addComponent(path);
+
+        // A prescribed function for the first coordinate, which is not
+        // prescribed by default.
+        model.updCoordinateSet().get("q0").setPrescribedFunction(Constant(0.3));
+        model.updCoordinateSet().get("q0").setDefaultIsPrescribed(false);
+
+        // Set coordinate values and realize to the position stage.
+        SimTK::State state = model.initSystem();
+        const Coordinate& q0 = model.getCoordinateSet().get("q0");
+        const Coordinate& q1 = model.getCoordinateSet().get("q1");
+        q0.setValue(state, 0.3, false);
+        q1.setValue(state, 0.15, false);
+        model.realizePosition(state);
+
+        // Check the moment arm calculation.
+        const double expected = -calcLengthDerivative(model, state, *path,
+                {{&q0, 1.0}, {&q1, 0.5}});
+        const double momentArm = path->computeMomentArm(state, q0);
+        CHECK_THAT(momentArm, Catch::Matchers::WithinAbs(expected, 1e-8));
+
+        // The coupling matters: the moment arm differs from the negative
+        // change in path length when q0 moves alone.
+        CHECK(std::abs(momentArm + calcLengthDerivative(model, state, *path,
+                {{&q0, 1.0}})) > 1e-3);
+
+        // Locking the coordinate does not change its moment arm.
+        q0.setLocked(state, true);
+        model.realizePosition(state);
+        CHECK_THAT(path->computeMomentArm(state, q0),
+                Catch::Matchers::WithinAbs(momentArm, 1e-10));
+
+        // Prescribing the coordinate does not change its moment arm.
+        q0.setLocked(state, false);
+        q0.setIsPrescribed(state, true);
+        REQUIRE(q0.isPrescribed(state));
+        model.realizeVelocity(state);
+        CHECK_THAT(path->computeMomentArm(state, q0),
+                Catch::Matchers::WithinAbs(momentArm, 1e-10));
+    }
+}
+
+TEST_CASE("Moment arms with a coordinate prescribed by a PositionMotion") {
+    // A slider whose coordinate is prescribed by a PositionMotion that is
+    // disabled by default but enabled in the state (as in MocoProblemRep).
+    // The path is parallel to the slider, so the moment arm is -1.
+    Model model;
+    auto* body = new Body("body", 1.0, SimTK::Vec3(0), SimTK::Inertia(1));
+    model.addBody(body);
+    auto* joint = new SliderJoint("slider", model.getGround(), *body);
+    model.addJoint(joint);
+
+    auto* path = new Scholz2015GeometryPath();
+    path->setName("path");
+    path->appendPathPoint(model.getGround(), SimTK::Vec3(-1, 0, 0));
+    path->appendPathPoint(*body, SimTK::Vec3(0));
+    model.addComponent(path);
+
+    auto* positionMotion = new PositionMotion();
+    positionMotion->setPositionForCoordinate(joint->getCoordinate(),
+            Constant(0.5));
+    positionMotion->setDefaultEnabled(false);
+    model.addComponent(positionMotion);
+
+    SimTK::State state = model.initSystem();
+    const Coordinate& coord = joint->getCoordinate();
+    coord.setValue(state, 0.5, false);
+    positionMotion->setEnabled(state, true);
+    REQUIRE_FALSE(coord.isPrescribed(state));
+
+    // computeMomentArm() disables the PositionMotion, so the moment arm is
+    // computed as if the coordinate is not prescribed.
+    model.realizePosition(state);
+    CHECK_THAT(path->computeMomentArm(state, coord),
+            Catch::Matchers::WithinAbs(-1.0, 1e-10));
+
+    // The PositionMotion remains enabled in the original state.
+    CHECK(positionMotion->getEnabled(state));
 }
 
 // Test a simple Scholz2015GeometryPath with a known solution. The path wraps

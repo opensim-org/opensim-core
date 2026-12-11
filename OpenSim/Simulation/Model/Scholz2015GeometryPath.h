@@ -325,6 +325,42 @@ public:
  * the cached (and likely incorrect) path length value computed prior to the
  * property change.
  *
+ * @subsection moment_arms Moment Arms
+ *
+ * computeMomentArm() computes the moment arm of the path with respect to a
+ * coordinate q_i using the generalized force method of Sherman, Seth, and Delp
+ * (2013), "What is a moment arm? Calculating muscle effectiveness in
+ * biomechanical models using generalized coordinates", as implemented by
+ * `SimTK::CableSpan::calcMomentArm()`:
+ *
+ * <pre>
+ * r_i = ~f * C_i / s
+ * </pre>
+ *
+ * where s is a unit path tension, f are the resulting mobility forces, and C_i
+ * is the coupling vector: the generalized speeds u that satisfy the
+ * velocity-level constraints enabled in the state when the rate of q_i is 1
+ * (qdot_i = 1). The moment arm is therefore with respect to the coordinate's
+ * value (q), not its speed (u).
+ *
+ * Joints whose generalized speeds are not the time derivatives of their
+ * coordinates (u != qdot; e.g., BallJoint, EllipsoidJoint) are supported.
+ * Additionaly, moment arm calculations account for any coordinates that are
+ * coupled to the coordinate via the constraints enabled in the state (e.g., a
+ * `CoordinateCouplerConstraint`). If the coordinate is locked or prescribed,
+ * either by its `prescribed_function` or by a `SimTK::Motion` (e.g., from a
+ * `PositionMotion`), the moment arm is computed as if it were free. An
+ * exception is thrown if the coordinate cannot move without violating the
+ * constraints enabled in the state.
+ *
+ * @note For best performance, realize the state to `SimTK::Stage::Velocity`
+ * before calling computeMomentArm(). Otherwise, and whenever the coordinate is
+ * locked or prescribed, the moment arm is computed on a copy of the
+ * `SimTK::State`, which requires re-solving the path. Additionally, if the
+ * coordinate is locked or prescribed, an internal copy of the `SimTK::State` is
+ * required to disable the locks or prescribed motions before computing the
+ * moment arm.
+ *
  * @see Scholz2015GeometryPathPoint
  * @see Scholz2015GeometryPathObstacle
  */
@@ -575,7 +611,6 @@ private:
             SimTK::CableSpanViaPointIndex, int>>;
     mutable SimTK::ResetOnCopy<ViaPointIndexes> _viaPointIndexes;
 
-    SimTK::ResetOnCopy<std::unique_ptr<MomentArmSolver> > _maSolver;
 };
 
 
