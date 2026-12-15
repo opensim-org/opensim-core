@@ -7,6 +7,10 @@ request related to the change, then we may provide the commit.
 This is not a comprehensive list of changes but rather a hand-curated collection of the more notable ones. For a comprehensive history, see the [OpenSim Core GitHub repo](https://github.com/opensim-org/opensim-core).
 
 
+v4.6.2
+======
+- Updated Simbody to fix the velocity-dependent (bias) accelerations of `CustomJoint`s in which one coordinate drives more than one rotation axis (e.g., `walker_knee` in the Rajagopal et al. (2016) model and its derivatives) or coordinates drive the rotation axes out of order. Kinematics are unaffected, but acceleration-level results for models with these joints may change. Results from earlier versions may not be exactly reproducible. (simbody/simbody#909, #4508)
+
 v4.6.1
 ======
 - Added `CantileverFreeBeamJoint`, a joint type providing a lightweight way for modeling flexible structures (e.g., the bending of the spinal column in a human or animal skeleton). (#4227)
