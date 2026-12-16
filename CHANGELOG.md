@@ -7,6 +7,12 @@ request related to the change, then we may provide the commit.
 This is not a comprehensive list of changes but rather a hand-curated collection of the more notable ones. For a comprehensive history, see the [OpenSim Core GitHub repo](https://github.com/opensim-org/opensim-core).
 
 
+v4.6.2
+======
+- Updated Simbody to fix the velocity-dependent (bias) accelerations of `CustomJoint`s in which one coordinate drives more than one rotation axis (e.g., `walker_knee` in the Rajagopal et al. (2016) model and its derivatives) or coordinates drive the rotation axes out of order. Kinematics are unaffected, but acceleration-level results for models with these joints may change. Results from earlier versions may not be exactly reproducible. (simbody/simbody#909, #4508)
+- Updated `Scholz2015GeometryPath::computeMomentArm()` to support moment arm calculations for joints where generalized speeds are not equal to the time derivative of generalized coordinates, `u != qdot` (e.g., `EllipsoidJoint`). Additionally, if the `SimTK::State` passed to `computeMomentArm()` is already realized to `SimTK::Stage::Velocity` and the coordinate is not locked or prescribed, no internal copy of the `SimTK::State` is required, greatly improving performance over the previously-used `MomentArmSolver`. (#4504)
+- Updated the implementation of `FunctionBasedPath::produceForces()` so that computed mobility forces account for joints where `u != qdot`. (#4504)
+
 v4.6.1
 ======
 - Added `CantileverFreeBeamJoint`, a joint type providing a lightweight way for modeling flexible structures (e.g., the bending of the spinal column in a human or animal skeleton). (#4227)

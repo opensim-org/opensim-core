@@ -226,6 +226,23 @@ public:
         return _mobilizerQIndex;
     };
     SimTK::MobilizedBodyIndex getBodyIndex() const { return _bodyIndex; };
+
+    /** The index of this coordinate's generalized coordinate in the system's
+    q vector (e.g., `state.getQ()`).
+
+    @note This assumes that the coordinate's joint uses Euler angles, so that
+    each of its coordinates has exactly one generalized coordinate and one
+    generalized speed. Model::initSystem() enables Euler angles, but if
+    quaternions are enabled instead (e.g., via
+    SimTK::SimbodyMatterSubsystem::setUseEulerAngles()), the returned index is
+    invalid. */
+    SimTK::QIndex getQIndex(const SimTK::State& s) const;
+
+    /** The index of this coordinate's generalized speed in the system's u
+    vector (e.g., `state.getU()`), i.e., the speed returned by getSpeedValue().
+    This speed is not necessarily the time derivative of the coordinate's value
+    (see getQDotValue()). */
+    SimTK::UIndex getUIndex(const SimTK::State& s) const;
     /**@}**/
 
     /* For internal consistency checking. Returns the user-specified MotionType
