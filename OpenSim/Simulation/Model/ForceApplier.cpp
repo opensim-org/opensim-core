@@ -19,6 +19,21 @@ void OpenSim::ForceApplier::implConsumeGeneralizedForce(
     );
 }
 
+void OpenSim::ForceApplier::implConsumeMobilityForce(
+    const SimTK::State& state,
+    SimTK::MobilizedBodyIndex mobilizedBodyIndex,
+    SimTK::MobilizerUIndex mobilizerUIndex,
+    double force)
+{
+    _matter->addInMobilityForce(
+        state,
+        mobilizedBodyIndex,
+        mobilizerUIndex,
+        force,
+        *_generalizedForces
+    );
+}
+
 void OpenSim::ForceApplier::implConsumeBodySpatialVec(
     const SimTK::State& state,
     const PhysicalFrame& body,

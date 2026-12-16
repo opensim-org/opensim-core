@@ -74,6 +74,7 @@ public:
 private:
 
     void implConsumeGeneralizedForce(const SimTK::State&, const Coordinate&, double) final;
+    void implConsumeMobilityForce(const SimTK::State&, SimTK::MobilizedBodyIndex, SimTK::MobilizerUIndex, double) final;
     void implConsumeBodySpatialVec(const SimTK::State&, const PhysicalFrame&, const SimTK::SpatialVec&) final;
     void implConsumePointForce(const SimTK::State&, const PhysicalFrame&, const SimTK::Vec3&, const SimTK::Vec3&) final;
 

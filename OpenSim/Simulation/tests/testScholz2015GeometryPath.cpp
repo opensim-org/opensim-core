@@ -25,6 +25,7 @@
 #include <OpenSim/Actuators/Millard2012EquilibriumMuscle.h>
 #include <OpenSim/Common/CommonUtilities.h>
 #include <OpenSim/Common/Constant.h>
+#include <OpenSim/Common/ExpressionBasedFunction.h>
 #include <OpenSim/Common/LinearFunction.h>
 #include <OpenSim/Simulation/Control/PrescribedController.h>
 #include <OpenSim/Simulation/Manager/Manager.h>
@@ -32,6 +33,8 @@
 #include <OpenSim/Simulation/Model/PathSpring.h>
 #include <OpenSim/Simulation/Model/Scholz2015GeometryPath.h>
 #include <OpenSim/Simulation/PositionMotion.h>
+#include <OpenSim/Simulation/SimbodyEngine/BallJoint.h>
+#include <OpenSim/Simulation/SimbodyEngine/CantileverFreeBeamJoint.h>
 #include <OpenSim/Simulation/SimbodyEngine/CoordinateCouplerConstraint.h>
 #include <OpenSim/Simulation/SimbodyEngine/EllipsoidJoint.h>
 #include <OpenSim/Simulation/SimbodyEngine/SliderJoint.h>
@@ -44,6 +47,89 @@
 #include <catch2/catch_all.hpp>
 
 using namespace OpenSim;
+
+namespace {
+
+// A pelvis welded to ground, a spine attached to the pelvis with a
+// CantileverFreeBeamJoint (whose parent frame is offset and rotated relative
+// to the pelvis), and a thigh attached to the pelvis with a pin joint.
+Model createLumbarModel() {
+    Model model;
+    model.setName("lumbar_model");
+    auto* pelvis = new Body("pelvis", 1.0, SimTK::Vec3(0), SimTK::Inertia(1));
+    auto* spine = new Body("spine", 1.0, SimTK::Vec3(0), SimTK::Inertia(1));
+    auto* thigh = new Body("thigh", 1.0, SimTK::Vec3(0), SimTK::Inertia(1));
+    model.addBody(pelvis);
+    model.addBody(spine);
+    model.addBody(thigh);
+    model.addJoint(new WeldJoint("ground_pelvis", model.getGround(), *pelvis));
+    auto* lumbar = new CantileverFreeBeamJoint("lumbar",
+            *pelvis, SimTK::Vec3(0.02, 0.1, -0.01),
+                     SimTK::Vec3(-SimTK::Pi/2, 0.1, 0.2),
+            *spine, SimTK::Vec3(0), SimTK::Vec3(0), 0.3);
+    for (int i = 0; i < 3; ++i) {
+        lumbar->upd_coordinates(i).setName("lumbar_coord_" + std::to_string(i));
+    }
+    model.addJoint(lumbar);
+    model.addJoint(new PinJoint("hip",
+            *pelvis, SimTK::Vec3(0.1, -0.1, 0.05), SimTK::Vec3(0),
+            *thigh, SimTK::Vec3(0, 0.2, 0), SimTK::Vec3(0)));
+    model.finalizeConnections();
+    return model;
+}
+
+Scholz2015GeometryPath& addPathSpring(Model& model) {
+    auto* spring = new PathSpring();
+    spring->setName("spring");
+    spring->setStiffness(1.0);
+    spring->setRestingLength(0.0);
+    spring->setDissipation(0.0);
+    spring->set_path(Scholz2015GeometryPath());
+    model.addComponent(spring);
+    return spring->updPath<Scholz2015GeometryPath>();
+}
+
+// A path with a moving origin on the lumbar joint's (offset) parent frame,
+// driven by the lumbar coordinates; a moving via point on the spine, driven by
+// the hip coordinate; and a fixed insertion on the thigh.
+Scholz2015GeometryPath& addMovingPath(Model& model) {
+    auto& path = addPathSpring(model);
+    const std::vector<std::string> abc = {"a", "b", "c"};
+    path.appendPathPoint(
+            model.getComponent<CantileverFreeBeamJoint>("/jointset/lumbar")
+                    .getParentFrame(),
+            ExpressionBasedFunction("0.03 + 0.02*sin(a) + 0.01*b*c", abc),
+            ExpressionBasedFunction("-0.02 + 0.03*cos(b) - 0.01*a", abc),
+            ExpressionBasedFunction("0.05 + 0.02*a*a + 0.01*sin(c)", abc),
+            {"/jointset/lumbar/lumbar_coord_0",
+             "/jointset/lumbar/lumbar_coord_1",
+             "/jointset/lumbar/lumbar_coord_2"});
+    path.appendPathPoint(model.getComponent<Body>("/bodyset/spine"),
+            ExpressionBasedFunction("0.04 + 0.02*sin(h)", {"h"}),
+            ExpressionBasedFunction("0.1 + 0.01*h*h", {"h"}),
+            ExpressionBasedFunction("0.02*cos(h)", {"h"}),
+            {"/jointset/hip/hip_coord_0"});
+    path.appendPathPoint(model.getComponent<Body>("/bodyset/thigh"),
+            SimTK::Vec3(0.05, -0.1, 0.02));
+    return path;
+}
+
+// Set the coordinate values and speeds (by default, values for the lumbar
+// model's four coordinates) and realize to Velocity.
+void setCoordinates(const Model& model, SimTK::State& state,
+        const SimTK::Vector& q =
+                SimTK::Vector(SimTK::Vec4(0.3, -0.4, 0.2, 0.5)),
+        const SimTK::Vector& u =
+                SimTK::Vector(SimTK::Vec4(0.7, -1.1, 0.5, 0.9))) {
+    const auto& coords = model.getCoordinateSet();
+    for (int i = 0; i < coords.getSize(); ++i) {
+        coords.get(i).setValue(state, q[i], false);
+        coords.get(i).setSpeedValue(state, u[i]);
+    }
+    model.realizeVelocity(state);
+}
+
+} // namespace
 
 TEST_CASE("Interface") {
     Model model = ModelFactory::createDoublePendulum();
@@ -1309,4 +1395,252 @@ TEST_CASE("Disabling warm starts unifies moment arm calculations") {
     auto lhs = computeDataPoints(useWarmStart, 0.0);
     auto rhs = computeDataPoints(useWarmStart, 0.45);
     compareDataPoints(lhs, rhs, 1e-6, useWarmStart);
+}
+
+TEST_CASE("Constant location functions match fixed path points") {
+    const SimTK::Vec3 location(0.03, -0.02, 0.05);
+
+    Model movingModel = createLumbarModel();
+    auto& movingPath = addPathSpring(movingModel);
+    const auto& frame = movingModel.getComponent<CantileverFreeBeamJoint>(
+            "/jointset/lumbar").getParentFrame();
+    movingPath.appendPathPoint(frame, LinearFunction(0., location[0]),
+            LinearFunction(0., location[1]), LinearFunction(0., location[2]),
+            {"/jointset/lumbar/lumbar_coord_0"});
+    movingPath.appendPathPoint(movingModel.getComponent<Body>("/bodyset/thigh"),
+            SimTK::Vec3(0.05, -0.1, 0.02));
+    SimTK::State movingState = movingModel.initSystem();
+    setCoordinates(movingModel, movingState);
+
+    Model fixedModel = createLumbarModel();
+    auto& fixedPath = addPathSpring(fixedModel);
+    const SimTK::Vec3 locationInPelvis =
+            fixedModel.getComponent<CantileverFreeBeamJoint>("/jointset/lumbar")
+                    .getParentFrame().findTransformInBaseFrame() * location;
+    fixedPath.appendPathPoint(fixedModel.getComponent<Body>("/bodyset/pelvis"),
+            locationInPelvis);
+    fixedPath.appendPathPoint(fixedModel.getComponent<Body>("/bodyset/thigh"),
+            SimTK::Vec3(0.05, -0.1, 0.02));
+    SimTK::State fixedState = fixedModel.initSystem();
+    setCoordinates(fixedModel, fixedState);
+
+    CHECK_THAT(movingPath.getLength(movingState),
+            Catch::Matchers::WithinAbs(fixedPath.getLength(fixedState), 1e-12));
+    CHECK_THAT(movingPath.getLengtheningSpeed(movingState),
+            Catch::Matchers::WithinAbs(
+                    fixedPath.getLengtheningSpeed(fixedState), 1e-12));
+}
+
+TEST_CASE("Fixed path points on offset frames match points on the base body") {
+    const SimTK::Vec3 location(0.03, -0.02, 0.05);
+    const SimTK::Vec3 insertion(0.05, -0.1, 0.02);
+
+    Model offsetModel = createLumbarModel();
+    auto& offsetPath = addPathSpring(offsetModel);
+    const auto& frame = offsetModel.getComponent<CantileverFreeBeamJoint>(
+            "/jointset/lumbar").getParentFrame();
+    offsetPath.appendPathPoint(frame, location);
+    offsetPath.appendPathPoint(offsetModel.getComponent<Body>("/bodyset/thigh"),
+            insertion);
+    SimTK::State offsetState = offsetModel.initSystem();
+    setCoordinates(offsetModel, offsetState);
+
+    Model baseModel = createLumbarModel();
+    auto& basePath = addPathSpring(baseModel);
+    basePath.appendPathPoint(baseModel.getComponent<Body>("/bodyset/pelvis"),
+            frame.findTransformInBaseFrame() * location);
+    basePath.appendPathPoint(baseModel.getComponent<Body>("/bodyset/thigh"),
+            insertion);
+    SimTK::State baseState = baseModel.initSystem();
+    setCoordinates(baseModel, baseState);
+
+    CHECK_THAT(offsetPath.getLength(offsetState),
+            Catch::Matchers::WithinAbs(basePath.getLength(baseState), 1e-12));
+
+    const int nb = offsetModel.getMatterSubsystem().getNumBodies();
+    const double tension = 2.0;
+    SimTK::Vector_<SimTK::SpatialVec> offsetBodyForces(nb,
+            SimTK::SpatialVec(SimTK::Vec3(0), SimTK::Vec3(0)));
+    SimTK::Vector_<SimTK::SpatialVec> baseBodyForces(nb,
+            SimTK::SpatialVec(SimTK::Vec3(0), SimTK::Vec3(0)));
+    SimTK::Vector offsetMobilityForces(offsetState.getNU(), 0.0);
+    SimTK::Vector baseMobilityForces(baseState.getNU(), 0.0);
+    offsetPath.addInEquivalentForces(offsetState, tension, offsetBodyForces,
+            offsetMobilityForces);
+    basePath.addInEquivalentForces(baseState, tension, baseBodyForces,
+            baseMobilityForces);
+    for (int i = 0; i < nb; ++i) {
+        CHECK_THAT((offsetBodyForces[i] - baseBodyForces[i]).norm(),
+                Catch::Matchers::WithinAbs(0.0, 1e-12));
+    }
+    CHECK_THAT((offsetMobilityForces - baseMobilityForces).norm(),
+            Catch::Matchers::WithinAbs(0.0, 1e-12));
+}
+
+TEST_CASE("Lengthening speed and moment arms are consistent with length") {
+    Model model = createLumbarModel();
+    auto& path = addMovingPath(model);
+    SimTK::State state = model.initSystem();
+    const SimTK::Vector q(SimTK::Vec4(0.3, -0.4, 0.2, 0.5));
+    const SimTK::Vector u(SimTK::Vec4(0.7, -1.1, 0.5, 0.9));
+    setCoordinates(model, state, q, u);
+
+    auto lengthAt = [&](const SimTK::Vector& qAt) {
+        SimTK::State s = state;
+        setCoordinates(model, s, qAt, u);
+        return path.getLength(s);
+    };
+
+    // Lengthening speed (qdot = u for these coordinates).
+    const double h = 1e-6;
+    const double lengthDot =
+            (lengthAt(q + h * u) - lengthAt(q - h * u)) / (2 * h);
+    CHECK_THAT(path.getLengtheningSpeed(state),
+            Catch::Matchers::WithinAbs(lengthDot, 1e-8));
+
+    // Moment arms from the forces the path produces (MomentArmSolver) must
+    // match -dL/dq, which requires the generalized forces of the moving
+    // points.
+    const auto& coords = model.getCoordinateSet();
+    for (int i = 0; i < coords.getSize(); ++i) {
+        SimTK::Vector dq(4, 0.0);
+        dq[i] = h;
+        const double expected = -(lengthAt(q + dq) - lengthAt(q - dq)) /
+                (2 * h);
+        CAPTURE(coords.get(i).getName());
+        CHECK_THAT(path.computeMomentArm(state, coords.get(i)),
+                Catch::Matchers::WithinAbs(expected, 1e-7));
+    }
+
+    // The independent coordinates include the lumbar coordinates, even though
+    // the path's origin frame (on the pelvis) is not a child of that joint.
+    CHECK(path.findIndependentCoordinates(state).size() == 4);
+}
+
+TEST_CASE("Forces do the same work as the tension when qdot != u") {
+    Model model;
+    auto* body = new Body("body", 1.0, SimTK::Vec3(0), SimTK::Inertia(1));
+    model.addBody(body);
+    auto* ball = new BallJoint("ball", model.getGround(), SimTK::Vec3(0),
+            SimTK::Vec3(0), *body, SimTK::Vec3(0, 0.2, 0), SimTK::Vec3(0));
+    for (int i = 0; i < 3; ++i) {
+        ball->upd_coordinates(i).setName("ball_coord_" + std::to_string(i));
+    }
+    model.addJoint(ball);
+    model.finalizeConnections();
+
+    auto& path = addPathSpring(model);
+    path.appendPathPoint(model.getGround(),
+            ExpressionBasedFunction("0.1 + 0.05*sin(a)", {"a"}),
+            ExpressionBasedFunction("0.3 + 0.04*a", {"a"}),
+            ExpressionBasedFunction("-0.05 + 0.03*cos(a)", {"a"}),
+            {"/jointset/ball/ball_coord_1"});
+    path.appendPathPoint(*body, SimTK::Vec3(0.05, -0.1, 0.02));
+    SimTK::State state = model.initSystem();
+    setCoordinates(model, state, SimTK::Vector(SimTK::Vec3(0.4, -0.3, 0.5)),
+            SimTK::Vector(SimTK::Vec3(0.7, -1.1, 0.5)));
+
+    const double tension = 3.0;
+    const auto& matter = model.getMatterSubsystem();
+    SimTK::Vector_<SimTK::SpatialVec> bodyForces(matter.getNumBodies(),
+            SimTK::SpatialVec(SimTK::Vec3(0), SimTK::Vec3(0)));
+    SimTK::Vector mobilityForces(state.getNU(), 0.0);
+    path.addInEquivalentForces(state, tension, bodyForces, mobilityForces);
+
+    double power = ~mobilityForces * state.getU();
+    for (SimTK::MobilizedBodyIndex i(0); i < matter.getNumBodies(); ++i) {
+        const SimTK::SpatialVec& V = matter.getMobilizedBody(i)
+                .getBodyVelocity(state);
+        power += ~bodyForces[i][0] * V[0] + ~bodyForces[i][1] * V[1];
+    }
+    CHECK_THAT(power, Catch::Matchers::WithinAbs(
+            -tension * path.getLengtheningSpeed(state), 1e-10));
+}
+
+TEST_CASE("Serialization") {
+    Model model = createLumbarModel();
+    auto& path = addMovingPath(model);
+    SimTK::State state = model.initSystem();
+    setCoordinates(model, state);
+    const double length = path.getLength(state);
+
+    model.print("testScholz2015GeometryPath_movingPointsModel.osim");
+    Model copy("testScholz2015GeometryPath_movingPointsModel.osim");
+    SimTK::State copyState = copy.initSystem();
+    setCoordinates(copy, copyState);
+    CHECK_THAT(copy.getComponent<PathSpring>("/spring").getPath()
+            .getLength(copyState),
+            Catch::Matchers::WithinAbs(length, 1e-12));
+}
+
+TEST_CASE("Path point accessors") {
+    Model model = createLumbarModel();
+    auto& path = addMovingPath(model);
+    SimTK::State state = model.initSystem();
+    const SimTK::Vector q(SimTK::Vec4(0.3, -0.4, 0.2, 0.5));
+    setCoordinates(model, state, q);
+    CHECK(path.getNumPathPoints() == 3);
+
+    const auto& origin = path.getOrigin();
+    REQUIRE(dynamic_cast<const Scholz2015GeometryPathMovingPoint*>(&origin));
+    CHECK(origin.getParentFrame().getAbsolutePathString() ==
+            "/jointset/lumbar/pelvis_offset");
+    CHECK(origin.findBaseFrame().getAbsolutePathString() == "/bodyset/pelvis");
+    const double a = q[0], b = q[1], c = q[2], h = q[3];
+    const SimTK::Vec3 expectedOrigin(0.03 + 0.02*std::sin(a) + 0.01*b*c,
+            -0.02 + 0.03*std::cos(b) - 0.01*a,
+            0.05 + 0.02*a*a + 0.01*std::sin(c));
+    CHECK_THAT((path.calcOriginLocationInGround(state) -
+                origin.getParentFrame().findStationLocationInGround(
+                        state, expectedOrigin)).norm(),
+            Catch::Matchers::WithinAbs(0., 1e-12));
+
+    CHECK(path.getNumViaPoints() == 1);
+    const auto& viaPoint = path.getPathPoint(1);
+    CHECK(dynamic_cast<const Scholz2015GeometryPathMovingPoint*>(&viaPoint));
+    const SimTK::Vec3 expectedViaPoint(0.04 + 0.02*std::sin(h), 0.1 + 0.01*h*h,
+            0.02*std::cos(h));
+    CHECK_THAT((path.calcViaPointLocationInGround(state, 0) -
+                viaPoint.getParentFrame().findStationLocationInGround(
+                        state, expectedViaPoint)).norm(),
+            Catch::Matchers::WithinAbs(0., 1e-12));
+
+    CHECK(&path.getPathPoint(0) == &origin);
+    const auto* insertion = dynamic_cast<const Scholz2015GeometryPathPoint*>(
+            &path.getInsertion());
+    REQUIRE(insertion);
+    CHECK(&path.getPathPoint(2) == insertion);
+    CHECK_THAT((path.calcInsertionLocationInGround(state) -
+                insertion->getParentFrame().findStationLocationInGround(
+                        state, insertion->get_location())).norm(),
+            Catch::Matchers::WithinAbs(0., 1e-12));
+
+    CHECK_THROWS(path.calcViaPointLocationInGround(state, -1));
+    CHECK_THROWS(path.calcViaPointLocationInGround(state, 1));
+}
+
+TEST_CASE("Invalid location functions") {
+    Model model = createLumbarModel();
+    auto& path = addPathSpring(model);
+    CHECK_THROWS_WITH(
+            path.appendPathPoint(model.getComponent<Body>("/bodyset/spine"),
+                    ExpressionBasedFunction("a", {"a"}),
+                    ExpressionBasedFunction("a + b", {"a", "b"}),
+                    ExpressionBasedFunction("a", {"a"}),
+                    {"/jointset/hip/hip_coord_0"}),
+            Catch::Matchers::ContainsSubstring(
+                    "Expected the location functions to take one argument "
+                    "per coordinate (1)"));
+
+    // The invalid point is not left in the path, so appending valid points
+    // afterwards succeeds.
+    CHECK(path.getNumPathElements() == 0);
+    path.appendPathPoint(model.getComponent<Body>("/bodyset/spine"),
+            ExpressionBasedFunction("a", {"a"}),
+            ExpressionBasedFunction("2*a", {"a"}),
+            LinearFunction(0., 0.1), {"/jointset/hip/hip_coord_0"});
+    path.appendPathPoint(model.getComponent<Body>("/bodyset/thigh"),
+            SimTK::Vec3(0.05, -0.1, 0.02));
+    CHECK(path.getNumPathPoints() == 2);
+    CHECK_NOTHROW(model.initSystem());
 }

@@ -26,9 +26,11 @@
 
 #include <OpenSim/Simulation/Model/AbstractGeometryPath.h>
 
+#include <OpenSim/Common/Function.h>
+
 #include <OpenSim/Simulation/Model/ContactGeometry.h>
-#include <OpenSim/Simulation/Model/PathPoint.h>
 #include <OpenSim/Simulation/MomentArmSolver.h>
+#include <OpenSim/Simulation/SimbodyEngine/Coordinate.h>
 
 #include <simbody/internal/CableSpan.h>
 namespace OpenSim {
@@ -42,35 +44,79 @@ namespace OpenSim {
  * `Scholz2015GeometryPath` are stored as an ordered list in the `path_elements`
  * property.
  *
- * @see Scholz2015GeometryPathPoint
+ * @see Scholz2015GeometryPathAbstractPoint
  * @see Scholz2015GeometryPathObstacle
  * @see Scholz2015GeometryPath
  */
-class OSIMSIMULATION_API Scholz2015GeometryPathElement : public Component {
-OpenSim_DECLARE_ABSTRACT_OBJECT(Scholz2015GeometryPathElement, Component);
+class OSIMSIMULATION_API Scholz2015GeometryPathElement : public ModelComponent {
+OpenSim_DECLARE_ABSTRACT_OBJECT(Scholz2015GeometryPathElement, ModelComponent);
 };
 
 /**
- * \section Scholz2015GeometryPathPoint
- * A class representing a point in a `Scholz2015GeometryPath`.
+ * \section Scholz2015GeometryPathAbstractPoint
+ * An abstract class representing a point in a `Scholz2015GeometryPath`, which
+ * the path must pass through.
  *
- * This class stores a `PathPoint`, which defines a fixed point on a
- * `PhysicalFrame` in the model. Users should not create instances of this class
- * directly. Instead, use the `appendPathPoint()` method of
- * `Scholz2015GeometryPath` to append path points.
+ * Concrete implementations of this class define the location of the point in
+ * the `PhysicalFrame` connected to the `parent_frame` socket, which may be
+ * fixed or depend on the state.
  *
+ * @see Scholz2015GeometryPathPoint
+ * @see Scholz2015GeometryPathMovingPoint
  * @see Scholz2015GeometryPath
  */
-class OSIMSIMULATION_API Scholz2015GeometryPathPoint :
+class OSIMSIMULATION_API Scholz2015GeometryPathAbstractPoint :
         public Scholz2015GeometryPathElement {
-OpenSim_DECLARE_CONCRETE_OBJECT(Scholz2015GeometryPathPoint,
+OpenSim_DECLARE_ABSTRACT_OBJECT(Scholz2015GeometryPathAbstractPoint,
         Scholz2015GeometryPathElement);
 public:
 //=============================================================================
 // SOCKETS
 //=============================================================================
-    OpenSim_DECLARE_UNNAMED_PROPERTY(PathPoint,
-            "A point fixed to a PhysicalFrame that the path must pass through.");
+    OpenSim_DECLARE_SOCKET(parent_frame, PhysicalFrame,
+            "The frame in which the point's location is defined.");
+
+//=============================================================================
+// METHODS
+//=============================================================================
+    /**
+     * Get the frame in which the point's location is defined.
+     */
+    const PhysicalFrame& getParentFrame() const;
+
+    /**
+     * Find the base frame of the point's parent frame.
+     */
+    const PhysicalFrame& findBaseFrame() const;
+
+    /**
+     * Create the `SimTK::CableSpanStation` for this point, defined in the base
+     * frame of the parent frame (see findBaseFrame()).
+     */
+    virtual SimTK::CableSpanStation createCableSpanStation() const = 0;
+};
+
+/**
+ * \section Scholz2015GeometryPathPoint
+ * A class representing a point in a `Scholz2015GeometryPath` that is fixed in
+ * its parent frame, at the location given by the `location` property.
+ *
+ * Users should not create instances of this class directly. Instead, use the
+ * `appendPathPoint()` method of `Scholz2015GeometryPath` to append path
+ * points.
+ *
+ * @see Scholz2015GeometryPath
+ */
+class OSIMSIMULATION_API Scholz2015GeometryPathPoint :
+        public Scholz2015GeometryPathAbstractPoint {
+OpenSim_DECLARE_CONCRETE_OBJECT(Scholz2015GeometryPathPoint,
+        Scholz2015GeometryPathAbstractPoint);
+public:
+//=============================================================================
+// PROPERTIES
+//=============================================================================
+    OpenSim_DECLARE_PROPERTY(location, SimTK::Vec3,
+            "The location of the point in the parent frame.");
 
 //=============================================================================
 // METHODS
@@ -78,11 +124,83 @@ public:
     // CONSTRUCTOR(S)
     Scholz2015GeometryPathPoint();
 
+    // PATH ELEMENT INTERFACE
+    SimTK::CableSpanStation createCableSpanStation() const override;
+
+    // OBJECT INTERFACE
+    void updateFromXMLNode(SimTK::Xml::Element& node,
+            int versionNumber) override;
+
+protected:
+    void extendScale(const SimTK::State& s, const ScaleSet& scaleSet) override;
+};
+
+/**
+ * \section Scholz2015GeometryPathMovingPoint
+ * A class representing a moving point in a `Scholz2015GeometryPath`.
+ *
+ * The location of the point in its parent frame is a function of a set of
+ * generalized coordinates, with components given by the properties
+ * `x_location`, `y_location`, and `z_location`. The arguments of the functions
+ * are the coordinates connected to the `coordinates` socket, in order. The
+ * functions must support first derivatives, which the path uses for its
+ * lengthening speed and for the generalized forces it applies through the
+ * coordinates.
+ *
+ * Users should not create instances of this class directly. Instead, use the
+ * `appendPathPoint()` methods of `Scholz2015GeometryPath` to append path
+ * points.
+ *
+ * @note The location functions are not currently updated when the model is
+ * scaled (e.g., via `Model::scale()`), so moving path points keep their
+ * unscaled locations in the parent frame.
+ *
+ * @see Scholz2015GeometryPath
+ */
+class OSIMSIMULATION_API Scholz2015GeometryPathMovingPoint :
+        public Scholz2015GeometryPathAbstractPoint {
+OpenSim_DECLARE_CONCRETE_OBJECT(Scholz2015GeometryPathMovingPoint,
+        Scholz2015GeometryPathAbstractPoint);
+public:
+//=============================================================================
+// PROPERTIES
+//=============================================================================
+    OpenSim_DECLARE_PROPERTY(x_location, Function,
+            "The x-component of the point's location in the parent frame as a "
+            "function of the connected coordinates.");
+    OpenSim_DECLARE_PROPERTY(y_location, Function,
+            "The y-component of the point's location in the parent frame as a "
+            "function of the connected coordinates.");
+    OpenSim_DECLARE_PROPERTY(z_location, Function,
+            "The z-component of the point's location in the parent frame as a "
+            "function of the connected coordinates.");
+
+//=============================================================================
+// SOCKETS
+//=============================================================================
+    OpenSim_DECLARE_LIST_SOCKET(coordinates, Coordinate,
+            "The coordinates associated with the location function arguments, "
+            "in order.");
+
+//=============================================================================
+// METHODS
+//=============================================================================
+    // CONSTRUCTOR(S)
+    Scholz2015GeometryPathMovingPoint();
+
     // ACCESSOR(S)
     /**
-     * Get the underlying `PathPoint`.
+     * Get the coordinates associated with the location function arguments, in
+     * order.
      */
-    const PathPoint& getPathPoint() const;
+    std::vector<const Coordinate*> getCoordinates() const;
+
+    // PATH ELEMENT INTERFACE
+    SimTK::CableSpanStation createCableSpanStation() const override;
+
+protected:
+    // COMPONENT INTERFACE
+    void extendFinalizeFromProperties() override;
 };
 
 /**
@@ -221,9 +339,9 @@ public:
  * \endcode
  *
  * @note We append path points *after* the `Scholz2015GeometryPath` has been
- * added to the `PathSpring`, so that the connections for each `PathPoint`'s
+ * added to the `PathSpring`, so that the connections for each path point's
  * parent frame `Socket` remain valid. If we instead called `set_path()` after
- * each `PathPoint` was appended, the `Socket` connections would be broken when
+ * each path point was appended, the `Socket` connections would be broken when
  * the `Scholz2015GeometryPath` is copied into the `PathSpring`.
  *
  * @subsection appending_obstacles Appending Wrap Obstacles
@@ -384,17 +502,32 @@ public:
             const SimTK::Vec3& location);
 
     /**
-     * Get the origin `PathPoint` of the path (i.e., the first path point).
+     * Append a moving path point to the path.
+     *
+     * The location in `frame` is a function of the coordinates at
+     * `coordinatePaths` (in order), with components given by `xLocation`,
+     * `yLocation`, and `zLocation`. The functions must take one argument per
+     * coordinate and support first derivatives.
+     *
+     * @see Scholz2015GeometryPathMovingPoint
      */
-    const PathPoint& getOrigin() const;
+    void appendPathPoint(const PhysicalFrame& frame,
+            const Function& xLocation, const Function& yLocation,
+            const Function& zLocation,
+            const std::vector<std::string>& coordinatePaths);
 
     /**
-     * Get the insertion `PathPoint` of the path (i.e., the last path point).
+     * Get the origin point of the path (i.e., the first path point).
      */
-    const PathPoint& getInsertion() const;
+    const Scholz2015GeometryPathAbstractPoint& getOrigin() const;
 
     /**
-     * Get the `PathPoint` at the specified index.
+     * Get the insertion point of the path (i.e., the last path point).
+     */
+    const Scholz2015GeometryPathAbstractPoint& getInsertion() const;
+
+    /**
+     * Get the path point at the specified index.
      *
      * The argument `pathPointIndex` is the index to the list of path points in
      * the path, not all path elements (e.g., obstacles). For example, if the
@@ -404,7 +537,38 @@ public:
      * @note Avoid repeated calls to this method in performance-critical
      * code, as it may involve searching through the path elements.
      */
-    const PathPoint& getPathPoint(int pathPointIndex) const;
+    const Scholz2015GeometryPathAbstractPoint& getPathPoint(
+            int pathPointIndex) const;
+
+    /**
+     * Calculate the location of the origin point in the ground frame.
+     *
+     * @pre The underlying system must be created (e.g., via
+     * Model::initSystem()) and the state realized to `SimTK::Stage::Position`.
+     */
+    SimTK::Vec3 calcOriginLocationInGround(const SimTK::State& s) const;
+
+    /**
+     * Calculate the location of the insertion point in the ground frame.
+     *
+     * @pre The underlying system must be created (e.g., via
+     * Model::initSystem()) and the state realized to `SimTK::Stage::Position`.
+     */
+    SimTK::Vec3 calcInsertionLocationInGround(const SimTK::State& s) const;
+
+    /**
+     * Calculate the location of the via point at the specified index in the
+     * ground frame.
+     *
+     * @pre The underlying system must be created (e.g., via
+     * Model::initSystem()) and the state realized to `SimTK::Stage::Position`.
+     * @throws Exception if `viaPointIndex` is less than 0 or greater than or
+     * equal to the number of via points.
+     *
+     * @see getNumViaPoints()
+     */
+    SimTK::Vec3 calcViaPointLocationInGround(const SimTK::State& s,
+            int viaPointIndex) const;
 
     /**
      * Add an obstacle to the path.
@@ -456,6 +620,11 @@ public:
      * Get the number of path points in the path.
      */
     int getNumPathPoints() const;
+
+    /**
+     * Get the number of via points in the path.
+     */
+    int getNumViaPoints() const;
 
     /**
      * Get the number of obstacles in the path.

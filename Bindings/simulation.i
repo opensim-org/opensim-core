@@ -211,6 +211,9 @@ OpenSim::ModelComponentSet<OpenSim::Controller>;
 %include <OpenSim/Simulation/Model/AbstractGeometryPath.h>
 %include <OpenSim/Simulation/Model/GeometryPath.h>
 %include <OpenSim/Simulation/Model/FunctionBasedPath.h>
+%ignore OpenSim::Scholz2015GeometryPathAbstractPoint::createCableSpanStation;
+%ignore OpenSim::Scholz2015GeometryPathPoint::createCableSpanStation;
+%ignore OpenSim::Scholz2015GeometryPathMovingPoint::createCableSpanStation;
 %include <OpenSim/Simulation/Model/Scholz2015GeometryPath.h>
 %include <OpenSim/Simulation/Model/Ligament.h>
 %include <OpenSim/Simulation/Model/Blankevoort1991Ligament.h>
