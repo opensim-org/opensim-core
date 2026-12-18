@@ -49,7 +49,7 @@ def getLabelFromMotionType(motionTypeEnum, level):
     elif motionTypeEnum == 2:
         if level == 'value': label = 'position (m)'
         elif level == 'speed': label = 'speed (m/s)'
-        elif level == 'accel': label = 'accel. (m/s^s)'
+        elif level == 'accel': label = 'accel. (m/s^2)'
         else: label = 'translate'
         return label
     elif motionTypeEnum == 3:
