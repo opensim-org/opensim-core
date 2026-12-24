@@ -30,7 +30,10 @@
 #include <catch2/catch_all.hpp>
 #include <Simbody.h>
 
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -675,4 +678,176 @@ TEST_CASE("StationDefinedFrame_StationDefinedFrameAdvancedLoadsFine")
     REQUIRE_NOTHROW(model.buildSystem());
     SimTK::State state = model.initializeState();
     model.realizeReport(state);
+}
+
+namespace {
+    // Refuse to overwrite an existing file. Clean up even after a failed REQUIRE.
+    struct AxisTestFile {
+        explicit AxisTestFile(const std::string& path) : name(path) {
+            REQUIRE(!std::filesystem::exists(name));
+        }
+        ~AxisTestFile() {
+            std::error_code ignored;
+            std::filesystem::remove(name, ignored);
+        }
+        const std::string name;
+    };
+}
+
+TEST_CASE("StationDefinedFrame preserves axis directions through XML")
+{
+    using SimTK::CoordinateAxis;
+    using SimTK::CoordinateDirection;
+    using SimTK::Vec3;
+    const CoordinateAxis axes[] = {CoordinateAxis::XCoordinateAxis(),
+            CoordinateAxis::YCoordinateAxis(), CoordinateAxis::ZCoordinateAxis()};
+    const char* labels[] = {"+x", "-x", "+y", "-y", "+z", "-z"};
+    const auto direction = [&](int i) {
+        return CoordinateDirection{axes[i / 2], i % 2 ? -1 : 1};
+    };
+    const auto local = [](int i) {
+        Vec3 unit(0);
+        unit[i / 2] = i % 2 ? -1 : 1;
+        return unit;
+    };
+
+    // The oblique triangle has AB parallel to (3,4,0) and normal (4,-3,0).
+    const auto roundTrip = [&](int line, int normal, bool oblique,
+                               bool useSetter, bool viaClone) {
+        Model model;
+        const auto station = [&](const char* name, Vec3 point) -> Station& {
+            auto& p = EmplaceModelComponent<Station>(
+                    model, model.getGround(), point);
+            p.setName(name);
+            return p;
+        };
+        auto& a = station("a", Vec3(0));
+        auto& b = station("b", oblique ? Vec3(.06, .08, 0) : Vec3(.1, 0, 0));
+        auto& c = station("c", oblique ? Vec3(0, 0, .1) : Vec3(0, .1, 0));
+        const Vec3 offset(.01, -.02, .03);
+        auto& origin = station("origin", offset);
+        auto& frame = EmplaceModelComponent<StationDefinedFrame>(model, "sdf",
+                direction(line), direction(normal), a, b, c, origin);
+        if (useSetter) {
+            frame.set_ab_x_ac_axis(labels[normal]);
+        }
+        const auto check = [&](Model& m) {
+            auto& state = m.initSystem();
+            m.realizePosition(state);
+            const auto* f = m.findComponent<StationDefinedFrame>("sdf");
+            REQUIRE(f);
+            CHECK(f->get_ab_axis() == labels[line]);
+            CHECK(f->get_ab_x_ac_axis() == labels[normal]);
+            const auto& X = f->getTransformInGround(state);
+            const Vec3 ab = oblique ? Vec3(.6, .8, 0) : Vec3(1, 0, 0);
+            const Vec3 n = oblique ? Vec3(.8, -.6, 0) : Vec3(0, 0, 1);
+            CHECK((X.p() - offset).norm() < 1e-10);
+            CHECK((X.R() * local(line) - ab).norm() < 1e-10);
+            CHECK((X.R() * local(normal) - n).norm() < 1e-10);
+            if (oblique && line == 1 && normal == 4) {
+                // -x,+z maps local +y to world -z.
+                const Vec3 point = X * Vec3(.1, .02, .03);
+                CHECK((point - Vec3(-.026, -.118, .010)).norm() < 1e-10);
+            }
+        };
+        check(model);
+        if (!useSetter) {
+            CHECK_FALSE(frame.getPropertyByName("ab_axis").getValueIsDefault());
+            CHECK_FALSE(frame.getPropertyByName("ab_x_ac_axis").getValueIsDefault());
+        }
+        std::unique_ptr<Model> copy;
+        if (viaClone) {
+            copy.reset(model.clone());
+            check(*copy);
+        }
+        const std::string file = std::string("sdf-axis-") + labels[line] +
+                labels[normal] + (useSetter ? "-setter" : "") +
+                (viaClone ? "-clone" : "") + (oblique ? "-oblique" : "") + ".osim";
+        const AxisTestFile cleanup(file);
+        REQUIRE((copy ? *copy : model).print(file));
+        if (!useSetter) {
+            std::ifstream input(file);
+            REQUIRE(input.good());
+            const std::string xml((std::istreambuf_iterator<char>(input)),
+                    std::istreambuf_iterator<char>{});
+            CHECK(xml.find("<ab_axis>") != std::string::npos);
+            CHECK(xml.find("<ab_x_ac_axis>") != std::string::npos);
+        }
+        Model loaded(file);
+        check(loaded);
+        if (oblique && line == 1 && normal == 4) {
+            const std::string second = "sdf-axis-second-round-trip.osim";
+            const AxisTestFile cleanupSecond(second);
+            REQUIRE(loaded.print(second));
+            Model twice(second);
+            check(twice);
+        }
+        const auto* restored = loaded.findComponent<StationDefinedFrame>("sdf");
+        REQUIRE(restored);
+        if (!useSetter) {
+            CHECK_FALSE(restored->getPropertyByName("ab_axis").getValueIsDefault());
+        }
+        CHECK_FALSE(restored->getPropertyByName("ab_x_ac_axis").getValueIsDefault());
+    };
+
+    for (int line = 0; line < 6; ++line) {
+        for (int normal = 0; normal < 6; ++normal) {
+            if (line / 2 == normal / 2) continue;
+            DYNAMIC_SECTION(labels[line] << " and " << labels[normal]) {
+                roundTrip(line, normal, true, false, false);
+            }
+        }
+    }
+    SECTION("constructor without a setter") {
+        roundTrip(0, 4, false, false, false);
+    }
+    SECTION("same-value setter control") {
+        roundTrip(0, 4, false, true, false);
+    }
+    SECTION("clone with both directions changed") {
+        roundTrip(3, 5, true, false, true);
+    }
+}
+
+TEST_CASE("StationDefinedFrame legacy XML without axes uses +x and +y")
+{
+    using SimTK::Vec3;
+    Model model;
+    const auto station = [&](const char* name, Vec3 point) -> Station& {
+        auto& p = EmplaceModelComponent<Station>(
+                model, model.getGround(), point);
+        p.setName(name);
+        return p;
+    };
+    auto& a = station("a", Vec3(0));
+    auto& b = station("b", Vec3(.1, 0, 0));
+    auto& c = station("c", Vec3(0, .1, 0));
+    auto frame = std::make_unique<StationDefinedFrame>();
+    frame->setName("sdf");
+    frame->connectSocket_point_a(a);
+    frame->connectSocket_point_b(b);
+    frame->connectSocket_point_c(c);
+    frame->connectSocket_origin_point(a);
+    model.addModelComponent(frame.release());
+    model.initSystem();
+    const std::string file = "sdf-legacy-omitted.osim";
+    const AxisTestFile cleanup(file);
+    REQUIRE(model.print(file));
+    std::ifstream input(file);
+    REQUIRE(input.good());
+    const std::string xml((std::istreambuf_iterator<char>(input)),
+            std::istreambuf_iterator<char>{});
+    REQUIRE(xml.find("<StationDefinedFrame ") != std::string::npos);
+    REQUIRE(xml.find("<ab_axis>") == std::string::npos);
+    REQUIRE(xml.find("<ab_x_ac_axis>") == std::string::npos);
+    input.close();
+
+    Model loaded(file);
+    loaded.initSystem();
+    const auto* restored = loaded.findComponent<StationDefinedFrame>("sdf");
+    REQUIRE(restored);
+    CHECK(restored->getPropertyByName("ab_axis").getValueIsDefault());
+    CHECK(restored->getPropertyByName("ab_x_ac_axis").getValueIsDefault());
+    CHECK(restored->get_ab_axis() == "+x");
+    CHECK(restored->get_ab_x_ac_axis() == "+y");
 }

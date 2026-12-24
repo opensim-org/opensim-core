@@ -191,10 +191,12 @@ OpenSim::StationDefinedFrame::StationDefinedFrame(
     const Station& pointB,
     const Station& pointC,
     const Station& originPoint)
+    : StationDefinedFrame()
 {
     setName(name);
-    constructProperty_ab_axis(to_string(abAxis));
-    constructProperty_ab_x_ac_axis(to_string(abXacAxis));
+    // Caller-supplied directions must survive XML even with different defaults.
+    set_ab_axis(to_string(abAxis));
+    set_ab_x_ac_axis(to_string(abXacAxis));
     connectSocket_point_a(pointA);
     connectSocket_point_b(pointB);
     connectSocket_point_c(pointC);
